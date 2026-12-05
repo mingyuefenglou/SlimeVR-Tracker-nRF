@@ -456,6 +456,21 @@ static bool usb_comms_active(void)
 	return get_status(SYS_STATUS_SERIAL_ACTIVE) != 0;
 }
 
+/* nini 诊断（restdump，dev 专用）：只读导出，供传感器线程在会话期间打印。
+ * 读 bool 不加锁——仅用于诊断，最坏情况打印到一次正在切换的旧值。 */
+bool sys_diag_usb_serial_active(void)
+{
+	return usb_comms_active();
+}
+bool sys_diag_wom_planned(void)
+{
+	return wom_planned;
+}
+bool sys_diag_wom_announced(void)
+{
+	return wom_announced;
+}
+
 // 充电静默：充满且插线保持且无通讯 → 3 分钟后熄灭全部灯光（拔线/通讯/按键/错误恢复）
 #define CHARGING_QUIET_DELAY_MS (3 * 60 * 1000)
 static int64_t charged_since_ms;

@@ -3,6 +3,7 @@
 #include "system/battery_tracker.h"
 #include "system/test_mode.h"
 #include "sensor/sensor.h"
+#include "sensor/restdump.h" /* nini dev 诊断 */
 #include "sensor/calibration/calibration.h"
 #include "sensor/calibration/online_mag.h"
 #if CONFIG_VQF_BENCH
@@ -2188,6 +2189,30 @@ static void console_cmd_debug(size_t argc, char **argv)
 	sensor_debug_start(duration);
 }
 
+/* nini restdump（dev 诊断）：启动定时会话；实际打印在传感器线程里按 10Hz 进行。
+ * 用法：restdump [1-120]（默认 20s）｜ restdump off */
+static void console_cmd_restdump(size_t argc, char **argv)
+{
+	char *arg = argc > 1 ? argv[1] : NULL;
+
+	if (arg && strcmp(arg, "off") == 0) {
+		restdump_stop();
+		return;
+	}
+	long seconds = 20;
+	if (arg) {
+		char *endptr;
+		long value = strtol(arg, &endptr, 10);
+		if (endptr != arg && *endptr == '\0' && value >= 1 && value <= 120) {
+			seconds = value;
+		} else {
+			printk("Usage: restdump [1-120|off]\n");
+			return;
+		}
+	}
+	restdump_start((uint32_t)seconds);
+}
+
 static void console_cmd_range(size_t argc, char **argv)
 {
 	char *arg = argc > 1 ? argv[1] : NULL;
@@ -2325,6 +2350,7 @@ static const struct console_cmd console_cmds[] = {
 	{"ledmode", console_cmd_ledmode},
 	{"ledbright", console_cmd_ledbright},
 	{"ledmap", console_cmd_ledmap},
+	{"restdump", console_cmd_restdump}, /* nini dev 诊断 */
 	{"calibrate", console_cmd_calibrate},
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	{"sens", console_cmd_sens},
