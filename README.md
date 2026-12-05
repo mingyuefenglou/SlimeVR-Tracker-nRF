@@ -39,7 +39,7 @@
 ## 主要差异
 
 * **ICM-40608 驱动**：16 字节 FIFO、±16g/±2000dps 量程、陀螺/加计双 AAF 抗混叠 + UI 低通调优
-* **QMC5883P 磁力计驱动**（QST 车规线，上游无）：0x2C 地址、8G 档 3750 LSB/G、原生 Single 模式、Suspend 中转、饱和拒收
+* **QMC5883P 磁力计驱动**（QST 车规线，上游无）：0x2C 地址、8G 档 3750 LSB/G、原生 Single 模式、Suspend 中转、饱和拒收；**直连 I2C 信任 DRDY**——静止时磁场不变、连续样本字节全同属正常，不再做字节全同抑制（旧版会误杀静止新样本、打乱采样周期）
 * **MMC5983MA 调优**：SET/RESET 时序 500µs、100Hz 档低噪声带宽、软件饱和检测
 * **ICM-42686/42688 滤波配置**：OFF 窗口写入 UI 低通 + 陀螺 AAF，补清 INT\_ASYNC\_RESET
 * **IMUCLK（pwmclock）门控**：32.768kHz 时钟输出默认关闭，探测到 ICM-4268x/45686 自动开启（驱动自带探活回退），亦可用 `pwmclock on|off|auto` 手动控制
@@ -81,6 +81,13 @@ export ZEPHYR_SDK_INSTALL_DIR=/opt/zephyr-sdk-1.0.1
 west build -b nini_slimevr_uf2 -d build --sysbuild --pristine -s app -- \
   -DBOARD_ROOT=$PWD/app
 # 产物：build/app/zephyr/zephyr.uf2 / .hex / .elf
+```
+
+**dev 诊断（可选，默认关）**：`CONFIG_NINI_DIAG` 默认 `n`，`restdump`（传感器/电源轨迹打印）/ `resttrace`（静息翻转）/ `wombypass`（诊断期临时旁路 USB 防睡）默认**不编译进正式固件**。只在抓现场轨迹时用独立片段开启，**不要写进 `prj.conf`**：
+
+```bash
+west build -b nini_slimevr_uf2 -d build --sysbuild --pristine -s app -- \
+  -DBOARD_ROOT=$PWD/app -Dapp_EXTRA_CONF_FILE=$PWD/app/nini_diag.conf
 ```
 
 ## 按键手势（SW0 阶梯长按）
