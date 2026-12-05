@@ -278,7 +278,9 @@ static const struct expected_write mmc5603_writes[] = {
 	EXPECT_WRITE(MMC5603NJ_CONTROL_2, MCTRL2_CMM_EN | MCTRL2_EN_PRD_SET | MSET_2000),
 };
 static const struct expected_write mmc5983_writes[] = {
-	EXPECT_WRITE(MMC5983MA_CONTROL_1, MBW_400Hz),
+	/* nini 调优：100Hz 档带宽取 MBW_200Hz（4ms，0.6mG）而非上游的 MBW_400Hz（2ms，0.8mG）——
+	 * 开 Auto_SR 时每样本 SET+RESET 两次测量共 8ms < 10ms 周期，裕量够且噪声再降 25%。 */
+	EXPECT_WRITE(MMC5983MA_CONTROL_1, MBW_200Hz),
 	EXPECT_WRITE(MMC5983MA_CONTROL_2, 0x80 | (MSET_2000 << 4) | 0x08 | MODR_100Hz),
 };
 static const struct expected_write qmc5883_writes[] = {
@@ -831,6 +833,10 @@ static int test_mmc5983_calibration_restores_control(void)
 {
 	const struct odr_case *test = &odr_cases[8];
 	reset_driver(test);
+	/* nini：mmc_mag_read 带 18-bit 轨饱和拒收（0 / 262143 判饱和）。假总线数据寄存器默认全 0，
+	 * 在真芯片上即负轨、会被拒收；低速档温度补偿要靠 SET/RESET 两次 mag_read，故把输出
+	 * 置于中点 131072（零场）：r0/r2/r4=0x80 → 各轴 raw=0x20000。 */
+	bus.registers[0] = bus.registers[2] = bus.registers[4] = 0x80;
 	float actual;
 	CHECK(mmc_update_odr(0.1f, &actual) == 0);
 	bus.registers[MMC5983MA_TOUT] = 42;

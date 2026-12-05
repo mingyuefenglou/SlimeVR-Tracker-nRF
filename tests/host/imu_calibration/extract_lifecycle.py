@@ -26,6 +26,15 @@ def function(path, name):
     raise RuntimeError(f"Unclosed function {name}")
 
 
+def defines(path, prefix):
+    """Pull `#define <prefix>...` lines so tests share the production thresholds."""
+    source = (root / path).read_text()
+    found = re.findall(rf"^#define {prefix}\w+[^\n]*", source, re.M)
+    if not found:
+        raise RuntimeError(f"Cannot find {prefix}* defines in {path}")
+    return "\n".join(found) + "\n"
+
+
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 (out / "clear_resume.inc").write_text(
@@ -33,7 +42,8 @@ out.mkdir(parents=True, exist_ok=True)
     + function("src/sensor/sensor.c", "main_imu_resume")
 )
 (out / "button.inc").write_text(
-    function("src/system/system.c", "sys_user_shutdown")
+    defines("src/system/system.c", "BTN_")  # nini 阶梯手势阈值，与固件同源
+    + function("src/system/system.c", "sys_user_shutdown")
     + function("src/system/system.c", "button_thread")
 )
 (out / "imu_worker.inc").write_text(

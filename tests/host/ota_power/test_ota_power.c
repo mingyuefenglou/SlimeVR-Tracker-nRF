@@ -37,11 +37,14 @@
 #define CONFIG_ACTIVE_TIMEOUT_THRESHOLD 15000
 #define CONFIG_SLEEP_ON_ACTIVE_TIMEOUT 1
 #define SYS_STATUS_CALIBRATION_RUNNING 1
-static bool test_active, calibration_active, ota_suppressed;
+static bool test_active, calibration_active, ota_suppressed, usb_active;
 static atomic_t main_suspended;
 static int64_t last_data_time, last_suspend_attempt_time;
 static bool test_mode_get(void) { return test_active; }
 static bool get_status(int status) { (void)status; return calibration_active; }
+/* nini：USB 通讯中（调参/日志会话）不自动睡眠——生产代码里的判定是
+ * get_status(SYS_STATUS_SERIAL_ACTIVE)，这里以可控布尔量代替。 */
+static bool usb_comms_active(void) { return usb_active; }
 #define ADAFRUIT_DFU_MAGIC_UF2_RESET 0x57
 static struct { uint32_t GPREGRET; } power_registers;
 #define NRF_POWER (&power_registers)
@@ -201,7 +204,7 @@ static void fixture(void)
 	link_ready = true;
 	wom_planned = wom_announced = wom_ready_timeout_initialized = false;
 	wom_deadline = wom_commit_at = wom_ready_timeout = wom_last_eligible = 0;
-	test_active = calibration_active = ota_suppressed = false;
+	test_active = calibration_active = ota_suppressed = usb_active = false;
 	atomic_set(&main_suspended, 0);
 	sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
 	sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
@@ -518,7 +521,7 @@ static void stale_generation_and_veto(void)
 	assert(physical_offs == 1);
 
 	/* Test/calibration/OTA can begin after the sensor's last publication. */
-	for (int veto = 0; veto < 5; veto++) {
+	for (int veto = 0; veto < 6; veto++) {
 		fixture(); memset(&ota, 0, sizeof(ota));
 		assert(sys_plan_WOM(false, now_ms + 5000) == 0);
 		for (int i = 0; i < 50; i++) {
@@ -530,6 +533,8 @@ static void stale_generation_and_veto(void)
 		ota_suppressed = veto == 2;
 		if (veto == 3) { now_ms += WOM_ELIGIBILITY_LEASE_MS; }
 		atomic_set(&main_suspended, veto == 4);
+		/* nini：USB 通讯活跃同样是 veto——必须走上路的取消+解锁路径（原独立 return true 会死锁） */
+		usb_active = veto == 5;
 		power_iteration();
 		assert(physical_offs == 0 && notice_phase == POWER_WOM_CANCELLED);
 	}

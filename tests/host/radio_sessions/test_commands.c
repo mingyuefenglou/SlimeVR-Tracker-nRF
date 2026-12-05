@@ -12,6 +12,8 @@
 #define SYS_STATUS_CONNECTION_ERROR 1
 #define SYS_STATUS_CALIBRATION_RUNNING 2
 #define TX_ERROR_THRESHOLD 10
+/* nini A0：链路活跃判据符号（esb_thread 体内引用「连续 N 次无 PONG 判掉线」，替身环境需提供） */
+#define LINK_LIVE_MISS_THRESHOLD 3
 #define WDT_CHANNEL_ESB 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define LOG_DBG(...) ((void)0)
@@ -33,6 +35,8 @@ static uint16_t sys_get_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | 
 static void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_t token) {}
 static inline unsigned irq_lock(void) { return 0; }
 static inline void irq_unlock(unsigned key) {}
+/* nini A0：PONG 受理 / 掉线跨阈值时恢复蓝灯图案（已连单拍 / 未连双击）的公开助手，替身环境空实现 */
+static void esb_restore_conn_led(void) {}
 static void receive_control(uint8_t flag);
 static void receive_stop(void);
 static bool inject_stop, replaced_shutdown, batch_active = true;
