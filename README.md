@@ -44,6 +44,30 @@
 * **ICM-42686/42688 滤波配置**：OFF 窗口写入 UI 低通 + 陀螺 AAF，补清 INT\_ASYNC\_RESET
 * **IMUCLK（pwmclock）门控**：32.768kHz 时钟输出默认关闭，探测到 ICM-4268x/45686 自动开启（驱动自带探活回退），亦可用 `pwmclock on|off|auto` 手动控制
 
+## 事件遥测（Tracker events）
+
+配套 receiver 固件可通过其 `scripts/hid_cmd.py` 客户端上报：校准生命周期、tracker 静息、融合滤波静息、已完成的按键组、电源生命周期通知（订阅与校准监视见 [receiver 事件指南](https://github.com/jitingcn/SlimeVR-Tracker-nRF-Receiver#tracker-events)）。
+
+`Tracker event telemetry` Kconfig 菜单提供四个相互独立的编译期开关，**默认全开**：
+
+| 选项 | 上报内容 |
+|---|---|
+| `CONFIG_TRACKER_EVENT_CALIBRATION` | 校准生命周期、进度与结果 |
+| `CONFIG_TRACKER_EVENT_TRACKER_REST` | tracker 运动/静息状态 |
+| `CONFIG_TRACKER_EVENT_FUSION_REST` | VQF/EqF 静息检测状态 |
+| `CONFIG_TRACKER_EVENT_POWER` | 电源意图、开机/唤醒、看门狗复位 |
+
+例如 `CONFIG_TRACKER_EVENT_FUSION_REST=n` 只关融合静息上报（含其重复与心跳）。这些开关**只影响遥测**，不改变融合、静息检测、校准、传感生命周期与电源管理时序；按键组事件独立于这四个开关，始终可用。
+
+这是**有界、尽力而为**的通道，不是可靠的动作日志：静息上报是「当前观测」，按键组是「离散动作」。`BOOT` / `WAKE` 在早期开机分类后延迟 3 秒；`WAKE` 仅指硬件 SYSTEMOFF 唤醒。检测到硬件看门狗复位会附带 `WATCHDOG_RESET`；retained 里的历史信道诊断不当作当前故障的证据。
+
+**电源语义（上游 `257125cd` 起的行为变化）**：
+
+- `WILL_WOM` 在真正入睡前**至少提前 5 秒**排队；运动或其它资格中断会撤回这一可逆请求并发出 `WOM_CANCELLED`
+- 「等 ESB/status 就绪」的 30 秒回退预算**每次开机只计一次**，从首次到达原空闲截止的未就绪睡眠尝试起算；取消或重排不续期
+- IMU 斜坡与活动超时的 Kconfig 下限提高为 **5000 ms**（我方现有取值均在其上）
+- `WILL_SHUTDOWN` / `WILL_REBOOT` 在各子系统拆除前获得**最长 500 ms** 的发送机会——**关机/重启过渡比以前多约半秒，属预期**；电源意图不保证迁移已完成，紧急看门狗复位与突然断电等不到通知送达
+
 ## SDK 与编译环境
 
 `west.yml` 选定 [jitingcn/sdk-nrf](https://github.com/jitingcn/sdk-nrf) `v3.4-branch`（跟随分支；基于官方 NCS v3.4.1 LTS）。
