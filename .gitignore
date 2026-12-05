@@ -32,6 +32,7 @@ compile_commands.json
 /tests/host/sensor_drivers/test_ict153xx
 /tests/host/sensor_drivers/test_icm45686
 /tests/host/sensor_drivers/test_lsm6dsv
+/tests/host/sensor_drivers/test_qmc5883p
 /tests/host/sensor_recovery/test_bmi_retrim
 
 # python-generated files

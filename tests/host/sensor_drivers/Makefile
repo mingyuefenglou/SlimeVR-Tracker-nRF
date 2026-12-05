@@ -22,15 +22,20 @@ HOST_HEADERS := $(wildcard zephyr/*.h zephyr/*/*.h hal/*.h)
 
 .PHONY: check clean
 
-check: test_mag_failures test_interface_intervals test_ict153xx test_icm45686 test_lsm6dsv
+check: test_mag_failures test_interface_intervals test_ict153xx test_icm45686 test_lsm6dsv test_qmc5883p
 	./test_mag_failures
 	./test_interface_intervals
 	./test_ict153xx
 	./test_icm45686
 	./test_lsm6dsv
+	./test_qmc5883p
 
 test_mag_failures: test_mag_failures.c $(MAG_SOURCES) $(MAG_SOURCES:.c=.h) $(COMMON_HEADERS) $(HOST_HEADERS) Makefile
 	$(CC) $(CFLAGS) -o $@ test_mag_failures.c $(MAG_SOURCES) $(LDLIBS)
+
+test_qmc5883p: test_qmc5883p.c ../../../src/sensor/mag/QMC5883P.c ../../../src/sensor/mag/QMC5883P.h \
+		$(COMMON_HEADERS) $(HOST_HEADERS) Makefile
+	$(CC) $(CFLAGS) -o $@ test_qmc5883p.c ../../../src/sensor/mag/QMC5883P.c $(LDLIBS)
 
 test_interface_intervals: test_interface_intervals.c ../../../src/sensor/interface.c \
 		../../../src/sensor/interface.h $(HOST_HEADERS) Makefile
@@ -49,4 +54,4 @@ test_lsm6dsv: test_lsm6dsv.c ../../../src/sensor/imu/LSM6DSV.c ../../../src/sens
 	$(CC) $(CFLAGS) -o $@ test_lsm6dsv.c ../../../src/sensor/imu/LSM6DSV.c $(LDLIBS)
 
 clean:
-	$(RM) test_mag_failures test_interface_intervals test_ict153xx test_icm45686 test_lsm6dsv
+	$(RM) test_mag_failures test_interface_intervals test_ict153xx test_icm45686 test_lsm6dsv test_qmc5883p
