@@ -739,6 +739,16 @@ config ESB_OTA_FORCE_RAM_ENGINE
         testing. Production nRF52840 OTA keeps the staging-area path unless
         this opt-in test profile is explicitly enabled.
 
+config NINI_DIAG
+    bool "nini dev diagnostics (restdump / resttrace / wombypass)"
+    default n
+    help
+        Debug-only console trace commands for the NiNi_Slime_5883 bring-up
+        (sensor rest evidence, 9D/6D yaw, mag feed, WOM veto state).
+        Off by default: release firmware must not contain these commands.
+        Enable only through an extra conf fragment at build time
+        (-Dapp_EXTRA_CONF_FILE=<app>/nini_diag.conf), never via prj.conf.
+
 rsource "Kconfig.sensors_drivers"
 
 source "Kconfig.zephyr"

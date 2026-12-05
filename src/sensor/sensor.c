@@ -34,7 +34,9 @@
 #include "calibration/mag_common.h"
 #include "calibration/online_mag.h"
 #include "motion_state.h"
-#include "restdump.h" /* nini restdump（dev 诊断） */
+#ifdef CONFIG_NINI_DIAG /* nini dev 诊断（restdump/resttrace），默认 n，正式固件不含 */
+#include "restdump.h"
+#endif
 #include "zephyr/logging/log.h"
 
 #include <math.h>
@@ -357,7 +359,9 @@ static void sensor_service_mag_ref(void)
 	/* Matrix publication in this sample takes precedence over an older request. */
 	pending = magneto_online_take_mag_ref(&norm, &dip) || pending;
 	if (pending && sensor_fusion->rebase_mag) {
-		restdump_on_rebase(); /* nini restdump（dev 诊断）：磁域重建计数 */
+#ifdef CONFIG_NINI_DIAG
+		restdump_on_rebase(); /* nini dev 诊断：磁域重建计数 */
+#endif
 		if (!isfinite(norm) || !isfinite(dip) || norm <= 0.0f || fabsf(dip) > (float)M_PI / 2.0f) {
 			norm = dip = 0.0f;
 		}
@@ -519,13 +523,15 @@ static struct {
 	float reference_q[4], previous_q[4];
 } sensor_motion_state = {.gyro_ms = -1, .accel_ms = -1, .frame_ms = -1};
 
-/* nini restdump（dev 诊断）：sensor_motion_observe() 判据用到的【实际值】，仅传感器线程写、
- * sensor_loop_publish 读。quiet/active 都是局部量，没有它就看不到到底卡在哪个量上。 */
+/* nini restdump（dev 诊断，CONFIG_NINI_DIAG）：sensor_motion_observe() 判据用到的【实际值】，
+ * 仅传感器线程写、sensor_loop_publish 读。quiet/active 都是局部量，没有它就看不到到底卡在哪个量上。 */
+#ifdef CONFIG_NINI_DIAG
 static struct {
 	float angle_rad, accel_dev;
 	bool accel_valid, active;
 	uint32_t quiet_ms, motion_ms;
 } nini_motion_dbg;
+#endif
 
 static void sensor_motion_reset(void)
 {
@@ -705,6 +711,7 @@ static bool sensor_motion_observe(
 		sensor_motion_state.quiet_ms = sensor_motion_state.motion_ms = 0;
 		memcpy(sensor_motion_state.reference_q, current_q, sizeof(sensor_motion_state.reference_q));
 	}
+#ifdef CONFIG_NINI_DIAG
 	/* nini restdump（dev 诊断）：落盘本次判据的实际值（驻留计数取状态机推进后的终值） */
 	nini_motion_dbg.angle_rad = angle;
 	nini_motion_dbg.accel_dev = sqrtf(evidence.accel_deviation_squared_m2_s4);
@@ -712,6 +719,7 @@ static bool sensor_motion_observe(
 	nini_motion_dbg.active = active;
 	nini_motion_dbg.quiet_ms = sensor_motion_state.quiet_ms;
 	nini_motion_dbg.motion_ms = sensor_motion_state.motion_ms;
+#endif
 	*resting = sensor_motion_state.resting;
 	return true;
 }
@@ -2601,7 +2609,9 @@ static void sensor_loop_process_mag(sensor_loop_frame_t *frame)
 			}
 		}
 		sensor_diagnostics_on_mag(uncalibrated_m, frame->raw_m);
-		restdump_on_mag(uncalibrated_m, frame->raw_m, mag_calibrated); /* nini restdump（dev 诊断） */
+#ifdef CONFIG_NINI_DIAG
+		restdump_on_mag(uncalibrated_m, frame->raw_m, mag_calibrated); /* nini dev 诊断 */
+#endif
 		float mx = frame->raw_m[0];
 		float my = frame->raw_m[1];
 		float mz = frame->raw_m[2];
@@ -2808,9 +2818,10 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 #endif
 	}
 	sensor_update_sensor_state(resting);
-	/* nini restdump（dev 诊断）：会话期间在传感器线程里按 10Hz 打印；未开会话时只做一次原子读即返回。
+#ifdef CONFIG_NINI_DIAG
+	/* nini restdump/resttrace（dev 诊断）：会话期间在传感器线程里按 10Hz 打印；未开会话时只做一次原子读即返回。
 	 * 只读——不调用 mag_read（会消耗 DRDY），也不调用 take_rest_observation（会吃掉遥测观测）。 */
-	if (restdump_is_active()) {
+	if (restdump_is_active() || restdump_trace_is_active()) {
 		float q6[4] = {0};
 		const float *q6p = NULL;
 		if (sensor_fusion->get_quat6) {
@@ -2834,6 +2845,7 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 		};
 		restdump_on_frame(&rd);
 	}
+#endif
 	if (!valid_q || !sensor_motion_frame_current(frame->sensor_epoch)) {
 #if CONFIG_SENSOR_USE_TCAL
 		sensor_runtime_calibration_check(false);

@@ -38,10 +38,15 @@ void sys_ota_reboot_resolve(bool prepared);
 bool vin_read(void);
 bool vbus_read(void);
 
-/* nini 诊断（restdump，dev 专用）：只读导出 USB 串口会话状态与 WOM 计划状态。
+#ifdef CONFIG_NINI_DIAG
+/* nini 诊断（dev 专用，CONFIG_NINI_DIAG）：只读导出 USB 串口会话状态与 WOM 计划状态。
  * 注意 SYS_STATUS_SERIAL_ACTIVE 是 DTR 电平——串口程序开着即恒真，与有无数据往来无关。 */
 bool sys_diag_usb_serial_active(void);
 bool sys_diag_wom_planned(void);
 bool sys_diag_wom_announced(void);
+/* dev 诊断：临时让 WOM 忽略 USB 串口 veto（默认关，重启即失）。set 返回旧值。 */
+bool sys_diag_wom_usb_bypass_set(bool enable);
+bool sys_diag_wom_usb_bypass_get(void);
+#endif
 
 #endif

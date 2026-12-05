@@ -22,6 +22,7 @@
  * 再包含一份会链接重定义。本板融合后端固定为 VQF，这里直接读 VQF 调试状态。 */
 #endif
 
+#ifdef CONFIG_NINI_DIAG
 #define RD_PRINT_PERIOD_MS 100
 
 static struct k_spinlock st_lock;
@@ -126,12 +127,82 @@ void restdump_on_rebase(void)
 	st.rebase_seq++;
 }
 
+/* ---- resttrace：只在状态翻转时打印（传感器线程） ---- */
+static struct {
+	atomic_t enabled;
+	bool has_prev, prev_rest, prev_act;
+	int64_t prev_idle;
+	int32_t prev_quiet;
+} tr;
+
+void restdump_trace_start(void)
+{
+	tr.has_prev = false;
+	atomic_set(&tr.enabled, 1);
+	printk("resttrace: on（REST 进/出、ACT 上升沿、IDLE 清零、QUIET 断裂时各打印一行；resttrace off 关闭）\n");
+}
+
+void restdump_trace_stop(void)
+{
+	atomic_set(&tr.enabled, 0);
+	printk("resttrace: off\n");
+}
+
+bool restdump_trace_is_active(void)
+{
+	return atomic_get(&tr.enabled) != 0;
+}
+
+static void trace_frame(const restdump_frame_t *f, int64_t now)
+{
+	if (atomic_get(&tr.enabled) == 0) {
+		return;
+	}
+	if (!tr.has_prev) {
+		tr.has_prev = true;
+		tr.prev_rest = f->resting;
+		tr.prev_act = f->active;
+		tr.prev_idle = f->idle_ms;
+		tr.prev_quiet = f->quiet_ms;
+		printk("RT up=%.1f START rest=%d act=%d idle=%lld\n", (double)now / 1000.0, f->resting,
+		       f->active, f->idle_ms);
+		return;
+	}
+	if (f->resting != tr.prev_rest) {
+		printk("RT up=%.1f REST->%d lin=%.3f ang=%.2fdeg dev=%.3f idle=%lld q=%d m=%d\n",
+		       (double)now / 1000.0, f->resting, (double)f->lin_accel,
+		       (double)(f->angle_rad * 57.29577951308232f), (double)f->accel_dev, f->idle_ms,
+		       f->quiet_ms, f->motion_ms);
+		tr.prev_rest = f->resting;
+	}
+	if (f->active && !tr.prev_act) {
+		/* 单帧 active 即刷新 LED 暗化时间戳——这一行出现的频度 = LED 减半被清零的频度 */
+		printk("RT up=%.1f ACT+ lin=%.3f ang=%.2fdeg dev=%.3f rest=%d idle=%lld\n", (double)now / 1000.0,
+		       (double)f->lin_accel, (double)(f->angle_rad * 57.29577951308232f), (double)f->accel_dev,
+		       f->resting, f->idle_ms);
+	}
+	tr.prev_act = f->active;
+	if (f->idle_ms < tr.prev_idle - 500) {
+		printk("RT up=%.1f IDLE-RESET %lld->%lld rest=%d act=%d\n", (double)now / 1000.0, tr.prev_idle,
+		       f->idle_ms, f->resting, f->active);
+	}
+	tr.prev_idle = f->idle_ms;
+	if (!f->resting && f->quiet_ms == 0 && tr.prev_quiet > 100) {
+		/* 静息「进入」所需的连续 quiet 被打断：本行即打断时刻的三个判据值 */
+		printk("RT up=%.1f QUIET-RESET q=%d->0 lin=%.3f ang=%.2fdeg dev=%.3f v=%d\n", (double)now / 1000.0,
+		       tr.prev_quiet, (double)f->lin_accel, (double)(f->angle_rad * 57.29577951308232f),
+		       (double)f->accel_dev, f->accel_valid);
+	}
+	tr.prev_quiet = f->quiet_ms;
+}
+
 void restdump_on_frame(const restdump_frame_t *f)
 {
+	int64_t now = k_uptime_get();
+	trace_frame(f, now);
 	if (atomic_get(&st.enabled) == 0) {
 		return;
 	}
-	int64_t now = k_uptime_get();
 	if (now >= st.end_ms) {
 		atomic_set(&st.enabled, 0);
 		printk("restdump: finished\n");
@@ -190,3 +261,5 @@ void restdump_on_frame(const restdump_frame_t *f)
 	st.max_dyaw9 = st.max_dyaw6 = st.max_draw = st.max_dcal = 0.0f;
 	st.mag_reads = st.mag_fused = 0;
 }
+
+#endif /* CONFIG_NINI_DIAG */

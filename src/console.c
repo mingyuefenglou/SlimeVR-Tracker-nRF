@@ -3,7 +3,9 @@
 #include "system/battery_tracker.h"
 #include "system/test_mode.h"
 #include "sensor/sensor.h"
-#include "sensor/restdump.h" /* nini dev 诊断 */
+#ifdef CONFIG_NINI_DIAG /* nini dev 诊断，默认 n */
+#include "sensor/restdump.h"
+#endif
 #include "sensor/calibration/calibration.h"
 #include "sensor/calibration/online_mag.h"
 #if CONFIG_VQF_BENCH
@@ -2189,6 +2191,7 @@ static void console_cmd_debug(size_t argc, char **argv)
 	sensor_debug_start(duration);
 }
 
+#ifdef CONFIG_NINI_DIAG
 /* nini restdump（dev 诊断）：启动定时会话；实际打印在传感器线程里按 10Hz 进行。
  * 用法：restdump [1-120]（默认 20s）｜ restdump off */
 static void console_cmd_restdump(size_t argc, char **argv)
@@ -2212,6 +2215,39 @@ static void console_cmd_restdump(size_t argc, char **argv)
 	}
 	restdump_start((uint32_t)seconds);
 }
+
+/* nini resttrace（dev 诊断）：长时开着的翻转轨迹；resttrace on|off，无参显示状态 */
+static void console_cmd_resttrace(size_t argc, char **argv)
+{
+	char *arg = argc > 1 ? argv[1] : NULL;
+
+	if (arg && strcmp(arg, "on") == 0) {
+		restdump_trace_start();
+	} else if (arg && strcmp(arg, "off") == 0) {
+		restdump_trace_stop();
+	} else {
+		printk("resttrace: %s (usage: resttrace on|off)\n", restdump_trace_is_active() ? "on" : "off");
+	}
+}
+
+/* nini wombypass（dev 诊断）：临时让 WOM 忽略 USB 串口 veto；wombypass on|off，无参显示状态 */
+static void console_cmd_wombypass(size_t argc, char **argv)
+{
+	char *arg = argc > 1 ? argv[1] : NULL;
+
+	if (arg && strcmp(arg, "on") == 0) {
+		sys_diag_wom_usb_bypass_set(true);
+	} else if (arg && strcmp(arg, "off") == 0) {
+		sys_diag_wom_usb_bypass_set(false);
+	} else {
+		printk("wombypass: %s (usage: wombypass on|off)\n", sys_diag_wom_usb_bypass_get() ? "on" : "off");
+		return;
+	}
+	printk("wombypass: %s（%s）\n", sys_diag_wom_usb_bypass_get() ? "on" : "off",
+	       sys_diag_wom_usb_bypass_get() ? "WOM 忽略 USB 串口 veto——串口开着也会入睡"
+					     : "WOM 恢复 USB 串口 veto");
+}
+#endif /* CONFIG_NINI_DIAG */
 
 static void console_cmd_range(size_t argc, char **argv)
 {
@@ -2350,7 +2386,11 @@ static const struct console_cmd console_cmds[] = {
 	{"ledmode", console_cmd_ledmode},
 	{"ledbright", console_cmd_ledbright},
 	{"ledmap", console_cmd_ledmap},
-	{"restdump", console_cmd_restdump}, /* nini dev 诊断 */
+#ifdef CONFIG_NINI_DIAG
+	{"restdump", console_cmd_restdump},
+	{"resttrace", console_cmd_resttrace},
+	{"wombypass", console_cmd_wombypass}, /* nini dev 诊断，默认不编译 */
+#endif
 	{"calibrate", console_cmd_calibrate},
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	{"sens", console_cmd_sens},

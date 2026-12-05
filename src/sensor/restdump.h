@@ -33,6 +33,13 @@ void restdump_start(uint32_t seconds);
 void restdump_stop(void);
 bool restdump_is_active(void);
 
+/* resttrace：长时开着的「翻转才打印」轨迹——只在静息进/出、active 上升沿、idle 被清零、
+ * quiet 连续计时被打断时各打印一行，用来回答「静息多久进、何时退、空闲计时何时被清」。
+ * 不受 20s 会话限制，可开 10~15 分钟。 */
+void restdump_trace_start(void);
+void restdump_trace_stop(void);
+bool restdump_trace_is_active(void);
+
 /* 传感器线程专用 */
 void restdump_on_frame(const restdump_frame_t *frame);
 void restdump_on_mag(const float raw[3], const float calibrated[3], bool fused);

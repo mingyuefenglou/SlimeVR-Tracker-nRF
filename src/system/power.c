@@ -456,11 +456,28 @@ static bool usb_comms_active(void)
 	return get_status(SYS_STATUS_SERIAL_ACTIVE) != 0;
 }
 
+#ifdef CONFIG_NINI_DIAG
+/* nini 诊断（dev 专用）：临时让 WOM 忽略 USB 串口 veto——否则串口 attached 时永远看不到
+ * 完整入睡链（5 秒预告 → 真正入睡）。默认关；console `wombypass on|off` 切换，重启即失。 */
+/* 命名不带 wom_ 前缀：tests/host/ota_power/run.py 会把 `static bool|int64_t wom_*;` 全部抽进替身环境，
+ * 带前缀会在那里变成未使用变量（-Werror）。 */
+static bool nini_wom_usb_bypass;
+
 /* nini 诊断（restdump，dev 专用）：只读导出，供传感器线程在会话期间打印。
  * 读 bool 不加锁——仅用于诊断，最坏情况打印到一次正在切换的旧值。 */
 bool sys_diag_usb_serial_active(void)
 {
 	return usb_comms_active();
+}
+bool sys_diag_wom_usb_bypass_set(bool enable)
+{
+	bool previous = nini_wom_usb_bypass;
+	nini_wom_usb_bypass = enable;
+	return previous;
+}
+bool sys_diag_wom_usb_bypass_get(void)
+{
+	return nini_wom_usb_bypass;
 }
 bool sys_diag_wom_planned(void)
 {
@@ -470,6 +487,7 @@ bool sys_diag_wom_announced(void)
 {
 	return wom_announced;
 }
+#endif /* CONFIG_NINI_DIAG */
 
 // 充电静默：充满且插线保持且无通讯 → 3 分钟后熄灭全部灯光（拔线/通讯/按键/错误恢复）
 #define CHARGING_QUIET_DELAY_MS (3 * 60 * 1000)
@@ -483,7 +501,11 @@ static bool sys_WOM(bool force, uint32_t generation)
 	 * gate below, under the policy mutex, must own this exact claim. */
 	k_mutex_lock(&power_plan_lock, K_FOREVER);
 	bool veto = esb_ota_is_active() || connection_get_ota_suppressed() ||
+#ifdef CONFIG_NINI_DIAG
+		(usb_comms_active() && !nini_wom_usb_bypass) || /* nini：USB 通讯中不自动睡眠；wombypass 仅供 dev 诊断 */
+#else
 		usb_comms_active() || /* nini：USB 通讯中（调参/日志会话）不自动睡眠 */
+#endif
 		test_mode_get() || get_status(SYS_STATUS_CALIBRATION_RUNNING) || main_imu_is_suspended();
 	if (!power_request_wom_claim_current(&power_requests, generation)) {
 		k_mutex_unlock(&power_plan_lock);
