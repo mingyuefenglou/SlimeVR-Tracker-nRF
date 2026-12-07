@@ -1161,9 +1161,19 @@ static void led_thread(void)
 	}
 }
 
+/* nini：关机/睡前关 LED（传统单仲裁板，#elif 分支）。上游 led_shutdown 等价：置全暗 +
+ * led_suspend() 关断路径。供 shutdown 线程调用（power.c/system.c 无条件调用，每板配置都须有定义）。 */
+void led_shutdown(void)
+{
+	set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
+	led_suspend();
+}
+
 #else
 static void led_thread(void)
 {
 	LOG_WRN("LED GPIO does not exist");
 }
+/* nini：无 LED 板的 led_shutdown 空实现（power.c/system.c 无条件调用，须有定义）。 */
+void led_shutdown(void) {}
 #endif /* LED_TRI_COLOR */
