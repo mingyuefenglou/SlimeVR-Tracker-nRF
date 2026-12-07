@@ -28,7 +28,11 @@
 
 /* Sensor feeds data to calibration */
 void sensor_calibration_process_accel(float a[3]);
-void sensor_calibration_process_gyro(float g[3]);
+/* Sensor owner: delta is old minus new firmware offset (unscaled dps).
+ * Return true for a new measured calibration, which resets residual bias. */
+bool sensor_calibration_process_gyro(float g[3], float reference_delta[3]);
+void sensor_calibration_reset_gyro_reference(void);
+bool sensor_calibration_gyro_reference_pending(void);
 void sensor_calibration_process_mag(float m[3]);
 
 void sensor_calibration_update_sensor_ids(int imu);
@@ -66,18 +70,22 @@ int sensor_calibration_validate_mag(float m_inv[][3], bool write);
 
 /* Candidate initialization only; live coefficients change through commits. */
 void sensor_calibration_identity_accel(float matrix[4][3]);
-void sensor_calibration_clear_mag(float m_inv[][3], bool write); // "request" mag cal
+int sensor_calibration_clear_mag(float m_inv[][3], bool write);
 
 enum sensor_calibration_request_id {
 	CAL_REQUEST_CLEAR = -1,
 	CAL_REQUEST_QUERY = 0,
 	CAL_REQUEST_IMU = 1,
-	CAL_REQUEST_ACCEL_6_SIDE = 2,
+	CAL_REQUEST_ACCEL_POSES = 2,
 	CAL_REQUEST_TCAL_BOOT = 3,
 	CAL_REQUEST_TCAL_RUNTIME = 4,
 	CAL_REQUEST_GYRO_SENS = 5,
 	/* Occupies the shared request slot throughout manual mag collection. */
 	CAL_REQUEST_MAG = 6,
+#if CONFIG_SENSOR_TCAL_HEATED
+	CAL_REQUEST_TCAL_HEATED = 7,
+	CAL_REQUEST_MAINTENANCE = 8,
+#endif
 };
 
 enum cal_request_origin {
@@ -92,8 +100,8 @@ int sensor_calibration_request(int id, enum cal_request_origin origin);
 uint16_t sensor_calibration_current_operation(void);
 
 void sensor_request_calibration(void);
-void sensor_request_calibration_6_side(void);
-void sensor_request_calibration_mag(void);
+void sensor_request_calibration_accel(void);
+int sensor_request_calibration_mag(void);
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 int sensor_request_calibration_sens(uint8_t axis, uint16_t revolutions);
 #endif

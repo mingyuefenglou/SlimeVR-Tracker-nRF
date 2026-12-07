@@ -24,17 +24,22 @@
 #include "connection/tracker_events.h"
 #include "sensor/sensor.h"
 #include "system/system.h"
+#include "system/power.h"
 #include "system/uptime.h"
 #include "system/watchdog.h"
 #include "util.h"
 
 #include <math.h>
 #include <string.h>
+#include <zephyr/sys/atomic.h>
 
 #include "bias_collect.h"
 #include "calibration.h"
 #include "tcal_mls_lut.h"
 #include "tcal_runtime.h"
+#if CONFIG_SENSOR_TCAL_HEATED
+#include "tcal_heated.h"
+#endif
 
 #if CONFIG_SENSOR_USE_TCAL
 
@@ -45,6 +50,18 @@ LOG_MODULE_REGISTER(cal_tcal_runtime, LOG_LEVEL_INF);
 #define TCAL_ACCUM_TEMP_DRIFT_MAX 0.53f
 #define TCAL_ACCUM_GYRO_RANGE_THRESHOLD 5.0f /* dps, windowed-mean range method */
 #define TCAL_ACCUM_GYRO_MOTION_WINDOW_MS 250 /* ms - smooth raw gyro noise before range check */
+/* Local, offset-invariant block rejection, not a zero-motion detector.
+ * The floor is an engineering tolerance, not sensor hardware qualification. */
+#define TCAL_ACCUM_ROBUST_BLOCKS 5
+#define TCAL_ACCUM_ROBUST_MIN_BLOCKS 3
+#define TCAL_ACCUM_ROBUST_FLOOR_DPS 0.05f
+#define TCAL_ACCUM_ROBUST_MAD_SCALE 8.8956f /* six Gaussian-equivalent sigmas */
+#define TCAL_ACCUM_RETAIN_PERCENT 80
+#if CONFIG_SENSOR_TCAL_HEATED
+/* Ignore brief boundary chatter; discarded candidate samples never enter
+ * either bin. Confirmation is time-based, independent of the gyro ODR. */
+#define TCAL_ACCUM_SLOT_CONFIRM_MS 250
+#endif
 
 #define TCAL_SAVE_SIGNIFICANCE_THRESHOLD 0.002f
 
@@ -54,10 +71,60 @@ static int64_t runtime_cal_rest_start = 0;
 static bool runtime_cal_rest_tracking = false;
 float runtime_cal_last_temp = NAN;
 
-static bool tcal_auto_calibration_enabled = false;
+static atomic_t tcal_auto_calibration_enabled;
 static bool tcal_compensation_enabled = true; /* until init_from_retained */
 /* Hot-path cache: avoid count/enable re-check every gyro sample. */
 static bool tcal_curve_apply_ready;
+static uint32_t reference_generation;
+static bool measured_bias_reset_pending;
+
+uint32_t sensor_tcal_reference_generation(void)
+{
+	return reference_generation;
+}
+
+bool sensor_tcal_take_bias_reset(void)
+{
+	bool reset = measured_bias_reset_pending;
+	measured_bias_reset_pending = false;
+	return reset;
+}
+
+void sensor_tcal_mark_measured_bias(void)
+{
+	measured_bias_reset_pending = true;
+	reference_generation++;
+	retained->fusion_id = 0;
+}
+
+void sensor_tcal_clear_doffset(void)
+{
+	sensor_tcal_lock();
+	if (tcal_curve_apply_ready && retained->bootCalState.doffset_valid) {
+		reference_generation++;
+		retained->fusion_id = 0;
+	}
+	retained->bootCalState.doffset_valid = false;
+	memset(retained->bootCalState.doffset, 0, sizeof(retained->bootCalState.doffset));
+	measured_bias_reset_pending = false;
+	sensor_tcal_unlock();
+}
+
+void sensor_tcal_refresh_model(void)
+{
+	sensor_tcal_clear_doffset();
+	sensor_tcal_model_changed();
+	if (tcal_compensation_enabled &&
+	    (tcal_curve_apply_ready || retained->tempCalState.count >= MLS_MIN_POINTS_FOR_FIT)) {
+		reference_generation++;
+		retained->fusion_id = 0;
+	}
+	sensor_tcal_refresh_apply_cache();
+	float temp = sensor_get_current_imu_temperature();
+	if (v_finite(&temp, 1)) {
+		sensor_tcal_build_lut_priority(temp);
+	}
+}
 
 tcal_temp_direction_t tcal_current_direction = TCAL_DIR_UNKNOWN;
 float tcal_direction_ref_temp = NAN;
@@ -66,11 +133,16 @@ static struct {
 	double gyro_sum[3];
 	double temp_sum;
 	int sample_count;
-	int temp_count;
+	int observed_count;
 	/* Gyro motion gate uses the range of short-window MEANS, not raw samples:
 	 * a large but stable zero-rate offset plus high-frequency noise (e.g.
 	 * >10 dps spread while stationary) must not abort accumulation. */
 	double gyro_win_sum[3];
+	double temp_win_sum;
+	/* Only full ODR-sized blocks enter this provisional group. Column 3 is
+	 * their paired temperature mean; no raw FIFO or learned curve needed. */
+	float block_mean[TCAL_ACCUM_ROBUST_BLOCKS][4];
+	uint8_t block_count;
 	int gyro_win_count;
 	int gyro_win_samples;
 	bool gyro_win_tracked;
@@ -84,36 +156,53 @@ static struct {
 	float temp_max;
 	bool active;
 	int64_t start_time;
+#if CONFIG_SENSOR_TCAL_HEATED
+	uint32_t reset_generation;
+	int slot;
+	int pending_slot;
+	int64_t pending_since;
+	int64_t last_sample_time;
+#endif
 } tcal_accum;
 
+#if CONFIG_SENSOR_TCAL_HEATED
+/* A consumed reset must still invalidate an average blocked on storage.
+ * Only the sensor owner advances seen; publishers compare the saved epoch. */
+static atomic_t tcal_accum_reset_generation;
+static uint32_t tcal_accum_seen_reset_generation;
+#else
 static int64_t tcal_accum_last_commit_time = 0;
+#endif
 
-static void tcal_accum_flush(void);
-static void tcal_save_point(int idx, const float bias[3], float measured_temp);
+static void tcal_accum_flush(bool heated);
+static void tcal_save_point(int idx, const float bias[3], float measured_temp, uint32_t reset_generation);
 static int sensor_boot_bias_collect(float *dest_bias, float *avg_temp);
 static int sensor_runtime_bias_collect(float *dest_bias, float *avg_temp);
 static int sensor_tcal_calculate_doffset(const float measured_bias[3], float temp, uint16_t operation);
 
 void sensor_tcal_refresh_apply_cache(void)
 {
+	sensor_tcal_lock();
 	tcal_curve_apply_ready =
 		tcal_compensation_enabled && (retained->tempCalState.count >= MLS_MIN_POINTS_FOR_FIT);
+	sensor_tcal_unlock();
 }
 
 bool sensor_tcal_curve_apply_ready(void)
 {
-	return tcal_curve_apply_ready;
+	sensor_tcal_lock();
+	bool ready = tcal_curve_apply_ready;
+	sensor_tcal_unlock();
+	return ready;
 }
 
 sensor_tcal_apply_mode_t sensor_tcal_get_apply_mode(void)
 {
-	if (!tcal_compensation_enabled) {
-		return SENSOR_TCAL_APPLY_DISABLED;
-	}
-	if (tcal_curve_apply_ready) {
-		return SENSOR_TCAL_APPLY_CURVE;
-	}
-	return SENSOR_TCAL_APPLY_ZRO_FALLBACK;
+	sensor_tcal_lock();
+	sensor_tcal_apply_mode_t mode = !tcal_compensation_enabled ? SENSOR_TCAL_APPLY_DISABLED :
+		tcal_curve_apply_ready ? SENSOR_TCAL_APPLY_CURVE : SENSOR_TCAL_APPLY_ZRO_FALLBACK;
+	sensor_tcal_unlock();
+	return mode;
 }
 
 const char *sensor_tcal_get_apply_mode_name(void)
@@ -154,6 +243,7 @@ void sensor_tcal_runtime_init_from_retained(void)
 	}
 
 	tcal_compensation_enabled = retained->tcal_enabled;
+	sensor_calibration_reset_gyro_reference();
 	sensor_tcal_refresh_apply_cache();
 	LOG_INF(
 		"T-Cal compensation: %s | apply=%s (points=%u, need>=%d)",
@@ -166,10 +256,7 @@ void sensor_tcal_runtime_init_from_retained(void)
 
 void update_tcal_state(void)
 {
-	// Invalidate lookup cache since calibration data changed
-	sensor_tcal_cache_invalidate();
-	sensor_tcal_refresh_apply_cache();
-
+	/* Callers publish the complete model under the T-Cal lock before storage. */
 	// Polynomial coefficients are no longer used; keep persisted storage zeroed
 	memset(retained->tempCalCoeffs, 0, sizeof(retained->tempCalCoeffs));
 	retained->tempCalState.degree = 0;
@@ -221,17 +308,28 @@ void update_tcal_state(void)
 		sizeof(retained->tempCalCoeffs)
 	);
 
-	// Update fusion bias while preserving orientation
-	sensor_request_fusion_bias_reset();
 }
 
 void sensor_tcal_set_auto_calibration(bool enabled)
 {
-	tcal_auto_calibration_enabled = enabled;
-	/* Do not set SYS_STATUS_CALIBRATION_RUNNING — that flag means blocking cal
-	 * and would stall WOM/status_ready for continuous bucket sampling. */
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (sensor_calibration_maintenance_begin() != 0) {
+		printk("T-Cal auto-calibration unchanged: calibration busy.\n");
+		return;
+	}
+#endif
+	atomic_set(&tcal_auto_calibration_enabled, enabled);
 	if (!enabled) {
-		tcal_accum_reset();
+		tcal_accum_request_reset();
+	}
+#if CONFIG_SENSOR_TCAL_HEATED
+	sensor_calibration_maintenance_end();
+#endif
+	/* Publish before cancelling reversible sleep; never hold the calibration
+	 * maintenance lock while acquiring the power policy mutex. A physical
+	 * shutdown that already committed cannot be withdrawn. */
+	if (enabled) {
+		sys_cancel_WOM();
 	}
 	LOG_INF("T-Cal Auto-calibration %s", enabled ? "enabled" : "disabled");
 }
@@ -239,7 +337,7 @@ void sensor_tcal_set_auto_calibration(bool enabled)
 // Get auto-calibration enabled status
 bool sensor_tcal_get_auto_calibration(void)
 {
-	return tcal_auto_calibration_enabled;
+	return atomic_get(&tcal_auto_calibration_enabled) != 0;
 }
 
 // =============================================================================
@@ -253,6 +351,26 @@ void tcal_accum_reset(void)
 	tcal_accum.temp_max = -INFINITY;
 }
 
+void tcal_accum_request_reset(void)
+{
+#if CONFIG_SENSOR_TCAL_HEATED
+	atomic_inc(&tcal_accum_reset_generation);
+#else
+	tcal_accum_reset();
+#endif
+}
+
+void tcal_accum_apply_reset(void)
+{
+#if CONFIG_SENSOR_TCAL_HEATED
+	uint32_t generation = (uint32_t)atomic_get(&tcal_accum_reset_generation);
+	if (generation != tcal_accum_seen_reset_generation) {
+		tcal_accum_reset();
+		tcal_accum_seen_reset_generation = generation;
+	}
+#endif
+}
+
 /**
  * Save a calibration point with hysteresis-aware blending.
  *
@@ -260,13 +378,13 @@ void tcal_accum_reset(void)
  * (not bucket center): bucket only addresses collisions; we do not assume
  * samples are uniform inside the bin.
  */
-static void tcal_save_point(int idx, const float bias[3], float measured_temp)
+static void tcal_save_point(int idx, const float bias[3], float measured_temp, uint32_t reset_generation)
 {
 	if (idx < 0 || idx >= TCAL_BUFFER_SIZE) {
 		LOG_WRN("T-Cal: Index %d out of range, skipping", idx);
 		return;
 	}
-	if (isnan(measured_temp)) {
+	if (!v_finite(&measured_temp, 1)) {
 		LOG_WRN("T-Cal: Invalid measured temperature, skipping save");
 		return;
 	}
@@ -277,6 +395,21 @@ static void tcal_save_point(int idx, const float bias[3], float measured_temp)
 		return;
 	}
 
+#if CONFIG_SENSOR_TCAL_HEATED
+	/* Storage precedes the session gate, which precedes model ownership. */
+	sys_warm_transaction_begin();
+	sensor_tcal_heated_lock();
+	if (sensor_tcal_heated_busy_locked() || sensor_tcal_heated_resetting_locked()
+	    || sensor_calibration_maintenance_active_locked()
+	    || reset_generation != (uint32_t)atomic_get(&tcal_accum_reset_generation)) {
+		sensor_tcal_heated_unlock();
+		sys_warm_transaction_end(false);
+		return;
+	}
+#else
+	(void)reset_generation;
+#endif
+	sensor_tcal_lock();
 	/* Update direction from measured temps (same-slot revisits may be ~equal). */
 	if (!isnan(tcal_direction_ref_temp)) {
 		float delta = measured_temp - tcal_direction_ref_temp;
@@ -338,9 +471,46 @@ static void tcal_save_point(int idx, const float bias[3], float measured_temp)
 		}
 	}
 
+#if CONFIG_SENSOR_TCAL_HEATED
+	retained->gyroTemp = measured_temp;
+#endif
+	if (!is_new_point && retained->tempCalPoints[idx].temp == measured_temp &&
+	    memcmp(retained->tempCalPoints[idx].bias, final_bias, sizeof(final_bias)) == 0) {
+		sensor_tcal_unlock();
+#if CONFIG_SENSOR_TCAL_HEATED
+		sensor_tcal_heated_unlock();
+		sys_warm_transaction_end(true);
+#endif
+		return;
+	}
 	retained->tempCalPoints[idx].temp = measured_temp;
 	memcpy(retained->tempCalPoints[idx].bias, final_bias, sizeof(float) * 3);
 	retained->tempCalState.valid = false;
+#if CONFIG_SENSOR_TCAL_HEATED
+	bool mark_warm = is_new_point || max_delta >= TCAL_SAVE_SIGNIFICANCE_THRESHOLD;
+	if (mark_warm) {
+		memset(retained->tempCalCoeffs, 0, sizeof(retained->tempCalCoeffs));
+		retained->tempCalState.degree = 0;
+		retained->tempCalState.valid = (retained->tempCalState.count >= 1);
+	}
+#endif
+	sensor_tcal_refresh_model();
+	sensor_tcal_unlock();
+#if CONFIG_SENSOR_TCAL_HEATED
+	sensor_tcal_heated_unlock();
+	/* Dirty-table overflow may flush storage. Release the request/model
+	 * locks first, but keep storage ownership through the warm marks. */
+	if (mark_warm) {
+		sys_warm_transaction_mark(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, sizeof(retained->gyroTemp));
+		sys_warm_transaction_mark(MAIN_GYRO_TCAL_STATE_ID, &retained->tempCalState,
+		                          sizeof(retained->tempCalState));
+		sys_warm_transaction_mark(MAIN_GYRO_TCAL_POINTS_ID, retained->tempCalPoints,
+		                          sizeof(retained->tempCalPoints));
+		sys_warm_transaction_mark(MAIN_GYRO_TCAL_COEFFS_ID, retained->tempCalCoeffs,
+		                          sizeof(retained->tempCalCoeffs));
+	}
+	sys_warm_transaction_end(true);
+#endif
 
 	LOG_INF(
 		"T-Cal: Committed point at idx %d (%.2fC): [%.5f, %.5f, %.5f] (delta: %.4f dps)",
@@ -352,6 +522,7 @@ static void tcal_save_point(int idx, const float bias[3], float measured_temp)
 		(double)max_delta
 	);
 
+#if !CONFIG_SENSOR_TCAL_HEATED
 	if (is_new_point || max_delta >= TCAL_SAVE_SIGNIFICANCE_THRESHOLD) {
 		update_tcal_state();
 	} else {
@@ -360,37 +531,191 @@ static void tcal_save_point(int idx, const float bias[3], float measured_temp)
 			(double)max_delta,
 			(double)TCAL_SAVE_SIGNIFICANCE_THRESHOLD
 		);
-		/* Keep CRC valid for soft-reset; do not dirty NVS for insignificant churn. */
+		/* Keep CRC valid for soft-reset without dirtying NVS for churn. */
 		retained_update();
-		sensor_tcal_cache_invalidate();
 	}
+#endif
+}
+
+
+/* Share the peak-to-peak gate across initialization, periodic sampling and
+ * heated final acceptance. Ordinary sampling retains its optional accel. */
+static bool tcal_accum_check_accel(bool heated)
+{
+	float a[3];
+#if CONFIG_SENSOR_TCAL_HEATED
+	bool have_accel = heated ? sensor_peek_accel_fresh(a, 2000) : sensor_peek_accel(a);
+#else
+	bool have_accel = sensor_peek_accel(a);
+#endif
+	if (heated && (!have_accel || !v_finite(a, 3))) {
+		tcal_accum_reset();
+		return false;
+	}
+	if (!have_accel) {
+		return true;
+	}
+	if (!tcal_accum.accel_tracking) {
+		memcpy(tcal_accum.min_a, a, sizeof(tcal_accum.min_a));
+		memcpy(tcal_accum.max_a, a, sizeof(tcal_accum.max_a));
+		tcal_accum.accel_tracking = true;
+		return true;
+	}
+	for (int j = 0; j < 3; j++) {
+		if (a[j] < tcal_accum.min_a[j]) {
+			tcal_accum.min_a[j] = a[j];
+		}
+		if (a[j] > tcal_accum.max_a[j]) {
+			tcal_accum.max_a[j] = a[j];
+		}
+		if (tcal_accum.max_a[j] - tcal_accum.min_a[j] > TCAL_ACCUM_ACCEL_MOTION_THRESHOLD) {
+			LOG_DBG(
+				"T-Cal: Accel motion in accumulator, axis %d (range: %.4f G), resetting",
+				j,
+				(double)(tcal_accum.max_a[j] - tcal_accum.min_a[j])
+			);
+			tcal_accum_reset();
+			return false;
+		}
+	}
+	return true;
+}
+
+static float tcal_accum_median(float values[TCAL_ACCUM_ROBUST_BLOCKS], int count)
+{
+	for (int i = 1; i < count; i++) {
+		float value = values[i];
+		int j = i;
+		while (j > 0 && values[j - 1] > value) {
+			values[j] = values[j - 1];
+			j--;
+		}
+		values[j] = value;
+	}
+	return count & 1 ? values[count / 2] : (values[count / 2 - 1] + values[count / 2]) * 0.5f;
+}
+
+/* Classify before committing anything. A common vector mask keeps temperature
+ * and all three gyro axes on exactly the same retained sample population. */
+static bool tcal_accum_commit_blocks(void)
+{
+	int count = tcal_accum.block_count;
+	tcal_accum.block_count = 0;
+	if (count < TCAL_ACCUM_ROBUST_MIN_BLOCKS) {
+		return true; /* An unsupported tail is not evidence. */
+	}
+	uint8_t accepted = (1U << count) - 1U;
+	for (int axis = 0; axis < 3; axis++) {
+		float values[TCAL_ACCUM_ROBUST_BLOCKS];
+		for (int i = 0; i < count; i++) {
+			values[i] = tcal_accum.block_mean[i][axis];
+		}
+		float center = tcal_accum_median(values, count);
+		for (int i = 0; i < count; i++) {
+			values[i] = fabsf(tcal_accum.block_mean[i][axis] - center);
+		}
+		float limit = MAX(TCAL_ACCUM_ROBUST_FLOOR_DPS,
+		                  TCAL_ACCUM_ROBUST_MAD_SCALE * tcal_accum_median(values, count));
+		for (int i = 0; i < count; i++) {
+			if (fabsf(tcal_accum.block_mean[i][axis] - center) > limit) {
+				accepted &= ~(1U << i);
+			}
+		}
+	}
+	int support = 0;
+	for (int i = 0; i < count; i++) {
+		support += !!(accepted & (1U << i));
+	}
+	if (support < TCAL_ACCUM_ROBUST_MIN_BLOCKS) {
+		return true;
+	}
+	for (int i = 0; i < count; i++) {
+		if (!(accepted & (1U << i))) {
+			continue;
+		}
+		for (int axis = 0; axis < 3; axis++) {
+			float mean = tcal_accum.block_mean[i][axis];
+			if (!tcal_accum.gyro_win_tracked) {
+				tcal_accum.min_g[axis] = mean;
+				tcal_accum.max_g[axis] = mean;
+			} else {
+				tcal_accum.min_g[axis] = fminf(tcal_accum.min_g[axis], mean);
+				tcal_accum.max_g[axis] = fmaxf(tcal_accum.max_g[axis], mean);
+			}
+			if (tcal_accum.max_g[axis] - tcal_accum.min_g[axis] >
+			    TCAL_ACCUM_GYRO_RANGE_THRESHOLD) {
+				/* Sustained changes remain motion, not disposable outliers. */
+				tcal_accum_reset();
+				return false;
+			}
+		}
+		tcal_accum.gyro_win_tracked = true;
+	}
+	for (int i = 0; i < count; i++) {
+		if (!(accepted & (1U << i))) {
+			continue;
+		}
+		for (int axis = 0; axis < 3; axis++) {
+			tcal_accum.gyro_sum[axis] +=
+				(double)tcal_accum.block_mean[i][axis] * tcal_accum.gyro_win_samples;
+		}
+		tcal_accum.temp_sum += (double)tcal_accum.block_mean[i][3] * tcal_accum.gyro_win_samples;
+		tcal_accum.sample_count += tcal_accum.gyro_win_samples;
+	}
+	return true;
 }
 
 /**
  * Flush the accumulator: compute average bias/temperature, save to the
  * appropriate temperature bucket.
  */
-static void tcal_accum_flush(void)
+static void tcal_accum_flush(bool heated)
 {
-	if (!tcal_accum.active || tcal_accum.sample_count < TCAL_ACCUM_MIN_SAMPLES) {
+	if (!tcal_accum.active || tcal_accum.observed_count < TCAL_ACCUM_MIN_SAMPLES ||
+	    !tcal_accum_commit_blocks()) {
 		return;
 	}
+	/* Never accept an unchecked partial raw block. Coverage includes those
+	 * discarded samples and unsupported groups, not just classified blocks. */
+	tcal_accum.gyro_win_count = 0;
+	memset(tcal_accum.gyro_win_sum, 0, sizeof(tcal_accum.gyro_win_sum));
+	tcal_accum.temp_win_sum = 0.0;
+	if (tcal_accum.sample_count < TCAL_ACCUM_MIN_SAMPLES ||
+	    (int64_t)tcal_accum.sample_count * 100 <
+	    (int64_t)tcal_accum.observed_count * TCAL_ACCUM_RETAIN_PERCENT) {
+		tcal_accum_reset();
+		return;
+	}
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (heated && !tcal_accum_check_accel(true)) {
+		return;
+	}
+#else
+	(void)heated;
+#endif
 
 	float avg_bias[3];
 	for (int axis = 0; axis < 3; axis++) {
 		avg_bias[axis] = (float)(tcal_accum.gyro_sum[axis] / tcal_accum.sample_count);
 	}
 
-	float avg_temp = (tcal_accum.temp_count > 0) ? (float)(tcal_accum.temp_sum / tcal_accum.temp_count) : NAN;
+	float avg_temp = (float)(tcal_accum.temp_sum / tcal_accum.sample_count);
 
-	if (isnan(avg_temp)) {
-		LOG_WRN("T-Cal: No valid temperature samples in accumulator, discarding");
+	if (!v_finite(&avg_temp, 1) || !v_finite(avg_bias, 3)) {
+		LOG_WRN("T-Cal: Invalid accumulator average, discarding");
 		tcal_accum_reset();
 		return;
 	}
 
 	/* Quasi-steady gate: reject fast thermal ramps so buckets stay near-static. */
-	float elapsed_s = (float)(k_uptime_get() - tcal_accum.start_time) / 1000.0f;
+	int64_t end_time = k_uptime_get();
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (heated) {
+		/* Boundary confirmation time is not part of the accepted window. */
+		end_time = tcal_accum.last_sample_time;
+	}
+#endif
+	float elapsed_s = (float)(end_time - tcal_accum.start_time) / 1000.0f;
 	if (elapsed_s < 0.001f) {
 		elapsed_s = 0.001f;
 	}
@@ -424,12 +749,24 @@ static void tcal_accum_flush(void)
 		idx
 	);
 
-	/* Last measured temp lives in retained; NVS only if point commit dirties warm set. */
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (heated) {
+		/* Reset requests also invalidate already-computed heated windows. */
+		if (tcal_accum.reset_generation == (uint32_t)atomic_get(&tcal_accum_reset_generation) &&
+		    idx == tcal_accum.slot) {
+			sensor_tcal_heated_accept_point(idx, avg_bias, avg_temp);
+		}
+		tcal_accum_reset();
+		return;
+	}
+	tcal_save_point(idx, avg_bias, avg_temp, tcal_accum.reset_generation);
+#else
+	/* Preserve the existing ordinary feature-off retained update ordering. */
 	retained->gyroTemp = avg_temp;
 	retained_update();
-
-	tcal_save_point(idx, avg_bias, avg_temp);
+	tcal_save_point(idx, avg_bias, avg_temp, 0);
 	tcal_accum_last_commit_time = k_uptime_get();
+#endif
 
 	tcal_accum_reset();
 }
@@ -444,27 +781,55 @@ static void tcal_accum_flush(void)
  * @param g Raw gyro reading (before bias subtraction)
  * @param temp Current IMU temperature
  */
-void sensor_tcal_feed_continuous_sample(const float g[3], float temp)
+static void tcal_accum_feed(const float g[3], float temp, bool heated)
 {
-	if (!tcal_auto_calibration_enabled) {
-		return;
-	}
-
 	// Validate temperature
-	if (isnan(temp) || temp < (float)CONFIG_SENSOR_POLY_TEMP_MIN || temp > (float)CONFIG_SENSOR_POLY_TEMP_MAX) {
+	if (!v_finite(&temp, 1) || temp < (float)CONFIG_SENSOR_POLY_TEMP_MIN || temp > (float)CONFIG_SENSOR_POLY_TEMP_MAX) {
 		return;
 	}
 
-	// A NaN/±inf sample would poison gyro_sum and be committed as a NaN
-	// calibration point (tcal_save_point validates temperature only).
+	/* Never let non-finite samples poison the accumulated sums. */
 	if (!v_finite(g, 3)) {
 		return;
 	}
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (heated) {
+		int slot = TEMP_TO_IDX(temp);
+		if (temp >= CONFIG_SENSOR_POLY_TEMP_MAX || slot < 0 || slot >= TCAL_BUFFER_SIZE) {
+			tcal_accum_reset();
+			return;
+		}
+		if (tcal_accum.active && slot != tcal_accum.slot) {
+			if (tcal_accum.pending_slot != slot) {
+				tcal_accum.pending_slot = slot;
+				tcal_accum.pending_since = k_uptime_get();
+				return;
+			}
+			if (k_uptime_get() - tcal_accum.pending_since < TCAL_ACCUM_SLOT_CONFIRM_MS) {
+				return;
+			}
+			/* Finish the old slot BEFORE admitting the confirmed new sample.
+			 * Short/rejected windows are discarded, not marked accepted. */
+			tcal_accum_flush(true);
+			tcal_accum_reset();
+		} else if (tcal_accum.active) {
+			tcal_accum.pending_slot = -1;
+		}
+		if (sensor_tcal_heated_slot_accepted(slot)) {
+			return;
+		}
+	}
+#endif
 
 	// Initialize accumulator on first sample
 	if (!tcal_accum.active) {
 		tcal_accum_reset();
 		tcal_accum.active = true;
+#if CONFIG_SENSOR_TCAL_HEATED
+		tcal_accum.reset_generation = tcal_accum_seen_reset_generation;
+		tcal_accum.slot = TEMP_TO_IDX(temp);
+		tcal_accum.pending_slot = -1;
+#endif
 		tcal_accum.start_time = k_uptime_get();
 		tcal_accum.gyro_win_sum[0] = 0.0;
 		tcal_accum.gyro_win_sum[1] = 0.0;
@@ -475,47 +840,30 @@ void sensor_tcal_feed_continuous_sample(const float g[3], float temp)
 		tcal_accum.temp_min = temp;
 		tcal_accum.temp_max = temp;
 		tcal_accum.accel_peek_div = 0;
-		float a0[3];
-		if (sensor_peek_accel(a0)) {
-			memcpy(tcal_accum.min_a, a0, sizeof(tcal_accum.min_a));
-			memcpy(tcal_accum.max_a, a0, sizeof(tcal_accum.max_a));
-			tcal_accum.accel_tracking = true;
+		if (!tcal_accum_check_accel(heated)) {
+			return;
 		}
 	}
 
-	// Motion detection: gyro windowed-mean range
+	/* Quarantine raw data until its full block has robust local support. */
 	for (int j = 0; j < 3; j++) {
 		tcal_accum.gyro_win_sum[j] += (double)g[j];
 	}
+	tcal_accum.temp_win_sum += (double)temp;
+	tcal_accum.observed_count++;
 	tcal_accum.gyro_win_count++;
 	if (tcal_accum.gyro_win_count >= tcal_accum.gyro_win_samples) {
+		int block = tcal_accum.block_count++;
 		for (int j = 0; j < 3; j++) {
-			float win_mean = (float)(tcal_accum.gyro_win_sum[j] / tcal_accum.gyro_win_count);
+			tcal_accum.block_mean[block][j] =
+				(float)(tcal_accum.gyro_win_sum[j] / tcal_accum.gyro_win_count);
 			tcal_accum.gyro_win_sum[j] = 0.0;
-			if (!tcal_accum.gyro_win_tracked) {
-				tcal_accum.min_g[j] = win_mean;
-				tcal_accum.max_g[j] = win_mean;
-			} else {
-				if (win_mean < tcal_accum.min_g[j]) {
-					tcal_accum.min_g[j] = win_mean;
-				}
-				if (win_mean > tcal_accum.max_g[j]) {
-					tcal_accum.max_g[j] = win_mean;
-				}
-			}
 		}
+		tcal_accum.block_mean[block][3] = (float)(tcal_accum.temp_win_sum / tcal_accum.gyro_win_count);
+		tcal_accum.temp_win_sum = 0.0;
 		tcal_accum.gyro_win_count = 0;
-		tcal_accum.gyro_win_tracked = true;
-		for (int j = 0; j < 3; j++) {
-			if (tcal_accum.max_g[j] - tcal_accum.min_g[j] > TCAL_ACCUM_GYRO_RANGE_THRESHOLD) {
-				LOG_DBG(
-					"T-Cal: Gyro motion in accumulator, axis %d (windowed-mean range: %.3f dps), resetting",
-					j,
-					(double)(tcal_accum.max_g[j] - tcal_accum.min_g[j])
-				);
-				tcal_accum_reset();
-				return;
-			}
+		if (tcal_accum.block_count == TCAL_ACCUM_ROBUST_BLOCKS && !tcal_accum_commit_blocks()) {
+			return;
 		}
 	}
 
@@ -525,49 +873,31 @@ void sensor_tcal_feed_continuous_sample(const float g[3], float temp)
 	 */
 	if (++tcal_accum.accel_peek_div >= TCAL_ACCUM_ACCEL_PEEK_DIV) {
 		tcal_accum.accel_peek_div = 0;
-		float a[3];
-		if (sensor_peek_accel(a)) {
-			if (!tcal_accum.accel_tracking) {
-				memcpy(tcal_accum.min_a, a, sizeof(tcal_accum.min_a));
-				memcpy(tcal_accum.max_a, a, sizeof(tcal_accum.max_a));
-				tcal_accum.accel_tracking = true;
-			} else {
-				for (int j = 0; j < 3; j++) {
-					if (a[j] < tcal_accum.min_a[j]) {
-						tcal_accum.min_a[j] = a[j];
-					}
-					if (a[j] > tcal_accum.max_a[j]) {
-						tcal_accum.max_a[j] = a[j];
-					}
-					if (tcal_accum.max_a[j] - tcal_accum.min_a[j] > TCAL_ACCUM_ACCEL_MOTION_THRESHOLD) {
-						LOG_DBG(
-							"T-Cal: Accel motion in accumulator, axis %d (range: %.4f G), resetting",
-							j,
-							(double)(tcal_accum.max_a[j] - tcal_accum.min_a[j])
-						);
-						tcal_accum_reset();
-						return;
-					}
-				}
-			}
+		if (!tcal_accum_check_accel(heated)) {
+			return;
 		}
 	}
 
-	// Accumulate gyro
-	tcal_accum.gyro_sum[0] += (double)g[0];
-	tcal_accum.gyro_sum[1] += (double)g[1];
-	tcal_accum.gyro_sum[2] += (double)g[2];
-	tcal_accum.sample_count++;
-
-	// Accumulate temperature
+	/* Observed thermal extrema remain independent of statistical rejection. */
 	if (temp < tcal_accum.temp_min) {
 		tcal_accum.temp_min = temp;
 	}
 	if (temp > tcal_accum.temp_max) {
 		tcal_accum.temp_max = temp;
 	}
-	tcal_accum.temp_sum += (double)temp;
-	tcal_accum.temp_count++;
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (heated) {
+		tcal_accum.last_sample_time = k_uptime_get();
+		/* The held starting band cannot exit until this first point exists.
+		 * All later slots finish on confirmed exit or normal target dwell. */
+		if (sensor_tcal_heated_start_window(temp) &&
+		    k_uptime_get() - tcal_accum.start_time >= TCAL_ACCUM_FLUSH_INTERVAL_MS &&
+		    tcal_accum.observed_count >= TCAL_ACCUM_MIN_SAMPLES) {
+			tcal_accum_flush(true);
+		}
+		return;
+	}
+#endif
 
 	// Check flush conditions
 	int64_t elapsed = k_uptime_get() - tcal_accum.start_time;
@@ -575,27 +905,61 @@ void sensor_tcal_feed_continuous_sample(const float g[3], float temp)
 
 	// Condition 1: Temperature drifted beyond one bucket width — flush early
 	// to avoid cross-bucket contamination, then start a new accumulation window
-	if (temp_drift > TCAL_ACCUM_TEMP_DRIFT_MAX && tcal_accum.sample_count >= TCAL_ACCUM_MIN_SAMPLES) {
+	if (temp_drift > TCAL_ACCUM_TEMP_DRIFT_MAX && tcal_accum.observed_count >= TCAL_ACCUM_MIN_SAMPLES) {
 		LOG_INF("T-Cal: Temperature drift %.2fC exceeded threshold, early flush", (double)temp_drift);
-		tcal_accum_flush();
+		tcal_accum_flush(heated);
 		return;
 	}
 
 	// Condition 2: Flush interval reached
-	if (elapsed >= TCAL_ACCUM_FLUSH_INTERVAL_MS && tcal_accum.sample_count >= TCAL_ACCUM_MIN_SAMPLES) {
-		tcal_accum_flush();
+	if (elapsed >= TCAL_ACCUM_FLUSH_INTERVAL_MS && tcal_accum.observed_count >= TCAL_ACCUM_MIN_SAMPLES) {
+		tcal_accum_flush(heated);
 		return;
 	}
 }
+
+void sensor_tcal_feed_continuous_sample(const float g[3], float temp)
+{
+	tcal_accum_apply_reset();
+	if (sensor_tcal_get_auto_calibration()) {
+		tcal_accum_feed(g, temp, false);
+	}
+}
+
+#if CONFIG_SENSOR_TCAL_HEATED
+/* Sensor owner, request lock held. These paths stage RAM points only. */
+void sensor_tcal_heated_accum_feed(const float g[3], float temp)
+{
+	tcal_accum_feed(g, temp, true);
+}
+
+void sensor_tcal_heated_accum_finish(void)
+{
+	tcal_accum_flush(true);
+	tcal_accum_reset();
+}
+#endif
 
 /**
  * Called when motion is detected — flush if enough data, then reset.
  */
 void sensor_tcal_continuous_motion_detected(void)
 {
+#if CONFIG_SENSOR_TCAL_HEATED
+	sensor_tcal_heated_lock();
+	tcal_accum_apply_reset();
+	if (sensor_tcal_heated_busy_locked() || sensor_tcal_heated_resetting_locked()) {
+		tcal_accum_reset();
+		sensor_tcal_heated_unlock();
+		return;
+	}
+	sensor_tcal_heated_unlock();
+#else
+	tcal_accum_apply_reset();
+#endif
 	if (tcal_accum.active) {
-		if (tcal_accum.sample_count >= TCAL_ACCUM_MIN_SAMPLES) {
-			tcal_accum_flush();
+		if (tcal_accum.observed_count >= TCAL_ACCUM_MIN_SAMPLES) {
+			tcal_accum_flush(false);
 		} else {
 			tcal_accum_reset();
 		}
@@ -611,7 +975,7 @@ void sensor_tcal_check_auto_calibration(float current_temp)
 
 	int64_t now = k_uptime_get();
 
-	if (!tcal_auto_calibration_enabled) {
+	if (!sensor_tcal_get_auto_calibration()) {
 		return;
 	}
 
@@ -825,8 +1189,13 @@ static int sensor_runtime_bias_collect(float *dest_bias, float *avg_temp)
  * This prevents using unreliable bias estimates from incomplete calibration.
  * Requires more than 4 sampling points to ensure proper temperature coverage.
  */
-static int sensor_tcal_calculate_doffset(const float measured_bias[3], float temp, uint16_t operation)
+static int sensor_tcal_calculate_doffset_locked(const float measured_bias[3], float temp, uint16_t operation)
 {
+	if (!tcal_compensation_enabled) {
+		cal_event_end(operation, CAL_OUTCOME_SKIPPED, CAL_PHASE_VALIDATE, CAL_REASON_DISABLED);
+		tracker_events_notify();
+		return 0;
+	}
 	// Check temperature calibration quality first
 	tcal_quality_t quality;
 	bool has_valid_tcal = sensor_tcal_assess_quality(temp, &quality);
@@ -852,11 +1221,6 @@ static int sensor_tcal_calculate_doffset(const float measured_bias[3], float tem
 			);
 		}
 
-		// Mark D_offset as invalid - use existing ZRO calibration only
-		retained->bootCalState.doffset_valid = false;
-		retained->bootCalState.doffset[0] = 0.0f;
-		retained->bootCalState.doffset[1] = 0.0f;
-		retained->bootCalState.doffset[2] = 0.0f;
 		cal_event_end(operation, CAL_OUTCOME_SKIPPED, CAL_PHASE_VALIDATE, CAL_REASON_NO_TCAL_COVERAGE);
 		tracker_events_notify();
 		return 0; // Not an error, just skipped
@@ -876,10 +1240,6 @@ static int sensor_tcal_calculate_doffset(const float measured_bias[3], float tem
 	// but handle it gracefully
 	if (!offset_calculated) {
 		LOG_ERR("D_offset: Failed to calculate curve bias despite passing quality check");
-		retained->bootCalState.doffset_valid = false;
-		retained->bootCalState.doffset[0] = 0.0f;
-		retained->bootCalState.doffset[1] = 0.0f;
-		retained->bootCalState.doffset[2] = 0.0f;
 		cal_event_end(operation, CAL_OUTCOME_FAILED, CAL_PHASE_VALIDATE, CAL_REASON_FIT_ERROR);
 		tracker_events_notify();
 		return -1;
@@ -915,6 +1275,7 @@ static int sensor_tcal_calculate_doffset(const float measured_bias[3], float tem
 	}
 
 	retained->bootCalState.doffset_valid = true;
+	sensor_tcal_mark_measured_bias();
 	cal_event_end(operation, CAL_OUTCOME_SUCCESS, CAL_PHASE_APPLIED, CAL_REASON_NONE);
 	tracker_events_notify();
 
@@ -926,6 +1287,14 @@ static int sensor_tcal_calculate_doffset(const float measured_bias[3], float tem
 	);
 
 	return 0;
+}
+
+static int sensor_tcal_calculate_doffset(const float measured_bias[3], float temp, uint16_t operation)
+{
+	sensor_tcal_lock();
+	int result = sensor_tcal_calculate_doffset_locked(measured_bias, temp, operation);
+	sensor_tcal_unlock();
+	return result;
 }
 
 static void sensor_boot_cal_abandon(uint8_t reason)
@@ -954,7 +1323,7 @@ static void sensor_boot_cal_abandon(uint8_t reason)
 void sensor_tcal_boot_calibration_check(void)
 {
 	// Check if feature is enabled
-	if (!retained->bootCalState.enabled) {
+	if (!retained->bootCalState.enabled || !sensor_tcal_get_enabled()) {
 		return;
 	}
 
@@ -1052,6 +1421,11 @@ void sensor_tcal_boot_calibration_check(void)
 int sensor_perform_boot_calibration(void)
 {
 	const uint16_t operation = sensor_calibration_current_operation();
+	if (!sensor_tcal_get_enabled()) {
+		cal_event_end(operation, CAL_OUTCOME_SKIPPED, CAL_PHASE_WAIT_STILL, CAL_REASON_DISABLED);
+		tracker_events_notify();
+		return 0;
+	}
 	LOG_INF("Boot Cal: Starting boot calibration");
 	/* Session D_offset only — never write measured bias into tempCalPoints. */
 	// Note: No LED changes for automatic boot calibration - keep it transparent
@@ -1135,7 +1509,6 @@ int sensor_perform_boot_calibration(void)
 	runtime_cal_last_time = k_uptime_get();
 
 	LOG_INF("Boot Cal: Completed successfully at %.2fC (uptime: %lld ms)", (double)avg_temp, runtime_cal_last_time);
-	sensor_request_fusion_bias_reset();
 
 	// Note: No LED flash for automatic boot calibration - keep it transparent
 	return 0;
@@ -1151,14 +1524,36 @@ void sensor_boot_cal_set_enabled(bool enabled)
 // Enable/disable T-Cal compensation (persisted via NVS)
 void sensor_tcal_set_enabled(bool enabled)
 {
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (sensor_calibration_maintenance_begin() != 0) {
+		printk("T-Cal compensation unchanged: calibration busy.\n");
+		return;
+	}
+#endif
+	sensor_tcal_lock();
 	if (tcal_compensation_enabled == enabled) {
+		sensor_tcal_unlock();
+#if CONFIG_SENSOR_TCAL_HEATED
+		sensor_calibration_maintenance_end();
+#endif
 		LOG_INF("T-Cal compensation already %s", enabled ? "enabled" : "disabled");
 		return;
 	}
 	tcal_compensation_enabled = enabled;
-	bool val = enabled;
-	sys_write(TCAL_ENABLED_ID, &retained->tcal_enabled, &val, sizeof(val));
+	retained->tcal_enabled = enabled;
+	reference_generation++;
+	retained->fusion_id = 0;
+	if (!enabled && measured_bias_reset_pending) {
+		/* A later enable must not reinterpret an unconsumed measurement. */
+		sensor_tcal_clear_doffset();
+	}
 	sensor_tcal_refresh_apply_cache();
+	sensor_tcal_unlock();
+	sys_write(TCAL_ENABLED_ID, &retained->tcal_enabled, &retained->tcal_enabled,
+	          sizeof(retained->tcal_enabled));
+#if CONFIG_SENSOR_TCAL_HEATED
+	sensor_calibration_maintenance_end();
+#endif
 	LOG_INF(
 		"T-Cal compensation %s (persisted) | apply=%s",
 		enabled ? "enabled" : "disabled",
@@ -1168,7 +1563,10 @@ void sensor_tcal_set_enabled(bool enabled)
 
 bool sensor_tcal_get_enabled(void)
 {
-	return tcal_compensation_enabled;
+	sensor_tcal_lock();
+	bool enabled = tcal_compensation_enabled;
+	sensor_tcal_unlock();
+	return enabled;
 }
 
 // Get boot calibration status
@@ -1180,11 +1578,13 @@ bool sensor_boot_cal_is_completed(void)
 // Get boot calibration D_offset
 void sensor_boot_cal_get_doffset(float offset[3])
 {
+	sensor_tcal_lock();
 	if (retained->bootCalState.doffset_valid) {
 		memcpy(offset, retained->bootCalState.doffset, sizeof(retained->bootCalState.doffset));
 	} else {
 		memset(offset, 0, sizeof(retained->bootCalState.doffset));
 	}
+	sensor_tcal_unlock();
 }
 
 // Reset boot calibration state (call before reboot/shutdown, not before WoM)
@@ -1192,10 +1592,7 @@ void sensor_boot_cal_reset(void)
 {
 	retained->bootCalState.completed = false;
 	retained->bootCalState.attempt_count = 0;
-	retained->bootCalState.doffset_valid = false;
-	retained->bootCalState.doffset[0] = 0.0f;
-	retained->bootCalState.doffset[1] = 0.0f;
-	retained->bootCalState.doffset[2] = 0.0f;
+	sensor_tcal_clear_doffset();
 	LOG_INF("Boot Cal: State reset (will recalibrate on next boot)");
 }
 
@@ -1269,7 +1666,6 @@ int sensor_perform_runtime_calibration(void)
 
 	// Update fusion bias while preserving orientation
 	LOG_INF("Runtime Cal: Completed at %.2fC, D_offset updated", (double)avg_temp);
-	sensor_request_fusion_bias_reset();
 
 	return 0;
 }
@@ -1393,6 +1789,14 @@ void sensor_runtime_cal_get_status(int64_t *last_cal_time, int64_t *rest_duratio
  */
 void sensor_tcal_test_methods(float temp)
 {
+	/* Prediction below is deliberately independent of the enable switch.
+	 * Only the sensor owner knows the offset actually used for the last sample. */
+	float applied_bias[3];
+	sensor_calibration_get_last_gyro_offset(applied_bias);
+	printk("Selected apply path: %s\n", sensor_tcal_get_apply_mode_name());
+	printk("Last applied gyro offset (not a prediction at test temperature):\n");
+	printk("  [%.5f, %.5f, %.5f] dps\n",
+	       (double)applied_bias[0], (double)applied_bias[1], (double)applied_bias[2]);
 	if (retained->tempCalState.count < 1) {
 		printk("No calibration data available.\n");
 		return;
@@ -1434,7 +1838,7 @@ void sensor_tcal_test_methods(float temp)
 		int result = sensor_tcal_mls_lookup(temp, mls_bias);
 
 		if (result == 0) {
-			printk("MLS Method (bandwidth=%.1fC):\n", (double)MLS_BANDWIDTH);
+			printk("Theoretical MLS prediction at test temperature (bandwidth=%.1fC):\n", (double)MLS_BANDWIDTH);
 			printk("  Bias: [%.5f, %.5f, %.5f] dps\n", (double)mls_bias[0], (double)mls_bias[1], (double)mls_bias[2]);
 		} else {
 			printk("MLS Method: FAILED\n");
@@ -1444,57 +1848,12 @@ void sensor_tcal_test_methods(float temp)
 		printk("MLS Method: Not enough points (need >= %d)\n\n", MLS_MIN_POINTS_FOR_FIT);
 	}
 
-	// Show boot cal D_offset if active
-	if (retained->bootCalState.doffset_valid) {
-		printk("Additional Offsets:\n");
-		printk(
-			"  Boot cal D_offset: [%.5f, %.5f, %.5f] dps\n",
-			(double)retained->bootCalState.doffset[0],
-			(double)retained->bootCalState.doffset[1],
-			(double)retained->bootCalState.doffset[2]
-		);
-		printk("\n");
-	}
+	float doffset[3];
+	sensor_boot_cal_get_doffset(doffset);
+	printk("Curve-relative session offset (used only on the curve path):\n");
+	printk("  [%.5f, %.5f, %.5f] dps\n",
+	       (double)doffset[0], (double)doffset[1], (double)doffset[2]);
 
-	// Show final effective bias that would be applied
-	printk("Final Effective Bias (as applied to gyro data):\n");
-
-	// Calculate what would actually be used using unified strategy: MLS -> Static
-	float final_bias[3] = {0.0f, 0.0f, 0.0f};
-	bool calculated = false;
-	const char *method_used = "static";
-
-	if (sensor_tcal_mls_lookup(temp, final_bias) == 0) {
-		calculated = true;
-		method_used = "MLS";
-	}
-
-	if (calculated) {
-		// tempCalCorrectionOffset is retained for compatibility only; no longer used.
-
-		// Add boot cal D_offset if valid
-		if (retained->bootCalState.doffset_valid) {
-			for (int i = 0; i < 3; i++) {
-				final_bias[i] += retained->bootCalState.doffset[i];
-			}
-		}
-
-		printk(
-			"  Total: [%.5f, %.5f, %.5f] dps\n",
-			(double)final_bias[0],
-			(double)final_bias[1],
-			(double)final_bias[2]
-		);
-		printk("  Method: %s (Unified Strategy: MLS -> Static)\n", method_used);
-	} else {
-		printk(
-			"  Fallback to static bias: [%.5f, %.5f, %.5f] dps\n",
-			(double)retained->gyroBias[0],
-			(double)retained->gyroBias[1],
-			(double)retained->gyroBias[2]
-		);
-		printk("  (No valid T-Cal method available)\n");
-	}
 
 	printk("\n=== End of T-Cal Method Comparison ===\n");
 }

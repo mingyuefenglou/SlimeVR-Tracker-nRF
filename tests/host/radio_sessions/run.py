@@ -75,7 +75,7 @@ static void host_tx_success(void)
 commands = [constants, block(esb, r"^struct esb_remote_cmd \{", True)]
 commands.extend(re.findall(r"^static (?:bool remote_command_rejected|uint32_t remote_command_generation);", esb, re.MULTILINE))
 registry = block(esb, r"^static const struct esb_remote_cmd esb_remote_cmds\[\] = \{", True)
-actual_handlers = ("esb_remote_cmd_shutdown", "esb_remote_cmd_data_collect_batch_on", "esb_remote_cmd_data_collect_batch_off")
+actual_handlers = ("esb_remote_cmd_shutdown", "esb_remote_cmd_data_collect_batch_on", "esb_remote_cmd_data_collect_batch_off", "esb_remote_cmd_tcal_heated_start", "esb_remote_cmd_set_channel")
 for name in actual_handlers:
     commands.append(function(esb, name))
 for name in sorted(set(re.findall(r", (esb_remote_cmd_\w+)\}", registry)) - set(actual_handlers)):
@@ -97,11 +97,41 @@ for name in ("connection_raw_collection_active", "connection_reset_raw_collectio
 returns_status = re.search(r"^int connection_set_data_collection_batch\(", connection, re.MULTILINE)
 collection.append("static int batch_request(bool enable, uint16_t rate) { " + ("return connection_set_data_collection_batch(enable, rate);" if returns_status else "connection_set_data_collection_batch(enable, rate); return 0;") + " }")
 
+# Keep the real status bit values and getter: treating the connection-error
+# mask as a bool in a fixture would hide a permanently blocked producer.
+status = (SOURCE / "system/status.c").read_text()
+start = esb.index("\t\t\t\t\tuint8_t rx_id = rx_payload.data[1];")
+end = esb.index("\n\t\t\t\t\tbool match_ctr", start)
+recovery = constants + "\n" + function(status, "get_status")
+recovery += "\n" + "\n".join(re.findall(r"^#define PING_RECOVERY_THRESHOLD[^\n]*", esb, re.MULTILINE))
+# nini：抽取的 PONG 处理块（822926ec 跨信道恢复 + 我方 A0 蓝灯链路活跃）引用 last_pong_ms /
+# esb_link_is_live / esb_restore_conn_led —— 测试替身（语义：有 PONG 即活跃；led 恢复空实现）。
+recovery += "\nstatic int64_t last_pong_ms = 0;\nstatic bool esb_link_is_live(void) { return last_pong_ms != 0; }\nstatic void esb_restore_conn_led(void) {}\n"
+recovery += "\nstatic void receive_valid_pong(void) { do {\n" + esb[start:end] + "\n(void)counter_diff;\n} while (0); }\n"
+
+channels = constants + "\n/* nini：A0 蓝灯链路符号替身——822926ec 合并后 esb_channel_search_poll/esb_pair/accept_pong 引用 */\n#define SYS_LED_PRIORITY_HIGHEST 0\nstatic int64_t last_pong_ms = 0;\nstatic void esb_restore_conn_led(void) {}\n" + "\n" + block(esb, r"^static const uint8_t __maybe_unused ESB_ALLOWED_CHANNELS\[\] = \{", True)
+channels += "\n#define ESB_ALLOWED_CHANNELS_COUNT (sizeof(ESB_ALLOWED_CHANNELS))\n"
+channels += esb[esb.index("K_MUTEX_DEFINE(esb_radio_lock);"):esb.index("#define TX_ERROR_THRESHOLD")]
+channels += "\n" + block(header, r"^static inline uint8_t esb_rf_channel_encode\(", False)
+channels += "\n" + function(esb, "esb_channel_search_poll")
+channels += "\n" + function(esb, "esb_deinitialize")
+start = esb.index("\t\t\t\tif (rx_payload.data[0] == ESB_PONG_TYPE)")
+end = esb.index("\n\t\t\t\t\tif (rx_id != tracker_id)", start)
+channels += "\nstatic bool accept_pong(void) { if (rx_payload.length != ESB_PONG_LEN) return false; do {\n" + esb[start:end] + "\nreturn true;\n}\n} while (0); return false; }\n"
+start = esb.index("\t\t\t\t\tif (pong_flags == ESB_PONG_FLAG_NORMAL)")
+end = esb.index("\n\n\t\t\t\t\tif (pong_flags == ESB_PONG_FLAG_DATA_COLLECT_METADATA)", start)
+channels += "\nstatic void receive_schedule(uint8_t pong_flags) {\n" + esb[start:end] + "\n}\n"
+channels += "\n" + function(esb, "esb_send_pair_step")
+channels += "\n" + function(esb, "esb_pair")
+start = esb.index("\t\tif (!paired_addr[0]) // zero, not paired")
+end = esb.index("\n\t\t} else {\n\t\t\tswitch (rx_payload.length)", start)
+channels += "\nstatic void receive_pair(void) { do {\n" + esb[start:end] + "\n}\n} while (0); }\n"
+
 with tempfile.TemporaryDirectory(prefix="tracker-radio-sessions-") as directory:
     temporary = Path(directory)
     (temporary / "connection").mkdir()
     (temporary / "connection/connection.h").write_text((SOURCE / "connection/connection.h").read_text())
-    for name, parts in (("payload", payload), ("commands", "\n\n".join(commands)), ("collection", "\n\n".join(collection))):
+    for name, parts in (("payload", payload), ("commands", "\n\n".join(commands)), ("collection", "\n\n".join(collection)), ("recovery", recovery), ("channels", channels), ("lifecycle", function(connection, "connection_thread"))):
         (temporary / f"{name}.inc").write_text(parts)
     # Keep hardware leaves in the established fixture; exercise the new private
     # packet through the same extracted production ESB dispatch.
@@ -142,7 +172,7 @@ int main(void) {
     return 0;
 }
 ''')
-    for name in ("payload", "commands", "collection"):
+    for name in ("payload", "commands", "collection", "recovery", "channels", "lifecycle"):
         if os.environ.get("RADIO_CASE") not in (None, name):
             continue
         binary = temporary / name
@@ -154,3 +184,6 @@ int main(void) {
         ]
         subprocess.run(command, check=True)
         subprocess.run([str(binary)], check=True)
+        if name == "commands":
+            subprocess.run(command + ["-DCONFIG_SENSOR_TCAL_HEATED=1"], check=True)
+            subprocess.run([str(binary)], check=True)

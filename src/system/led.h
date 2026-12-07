@@ -112,4 +112,8 @@ void reset_led_binding(void);
 // 磁校准进度（0-10000；校准线程写、LED 线程读）
 extern volatile uint16_t led_cal_progress;
 
+/* nini：关机/睡前关全部 LED（供 shutdown 线程调用，非 ISR / 非 LED worker）。
+ * 上游 led_shutdown 的等价实现——我方三通道设计见 led.c（置关机标志+全黑+led_suspend）。 */
+void led_shutdown(void);
+
 #endif

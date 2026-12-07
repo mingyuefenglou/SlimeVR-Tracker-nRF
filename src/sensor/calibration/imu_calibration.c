@@ -3,6 +3,12 @@
 #include "util.h"
 #include "imu_calibration.h"
 #include "connection/tracker_events.h"
+#if CONFIG_SENSOR_USE_TCAL
+#include "tcal_runtime.h"
+#endif
+#if CONFIG_SENSOR_TCAL_HEATED
+#include "tcal_heated.h"
+#endif
 
 #include <errno.h>
 #include <math.h>
@@ -24,6 +30,9 @@ static bool clearing;
 static bool fusion_stale;
 static bool fusion_save_pending;
 static bool clear_event_pending;
+#if CONFIG_SENSOR_TCAL_HEATED
+static bool heated_reserved;
+#endif
 
 /* One complete transaction: first accepted candidate cannot be overwritten.
  * No wait for the sensor thread (calibration can temporarily suspend it). */
@@ -79,7 +88,7 @@ void sensor_calibration_imu_load(void)
 	}
 #endif
 	bool heal_matrix = !v_finite(&initial.accel_matrix[0][0], 12);
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 	float diagonal[3] = {initial.accel_matrix[1][0], initial.accel_matrix[2][1], initial.accel_matrix[3][2]};
 	float magnitude = v_avg(diagonal);
 	float average[3] = {magnitude, magnitude, magnitude};
@@ -127,6 +136,11 @@ void sensor_calibration_snapshot(sensor_imu_calibration_t *out)
 
 static int reserve_candidate(void)
 {
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (heated_reserved) {
+		return -EBUSY;
+	}
+#endif
 	if (closing) {
 		return -ESHUTDOWN;
 	}
@@ -135,6 +149,26 @@ static int reserve_candidate(void)
 	}
 	return clearing || pending.effect != SENSOR_CALIBRATION_UNCHANGED || pending.persist ? -EBUSY : 0;
 }
+
+#if CONFIG_SENSOR_TCAL_HEATED
+int sensor_calibration_imu_reserve_heated(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
+	int err = reserve_candidate();
+	if (!err) {
+		heated_reserved = true;
+	}
+	k_spin_unlock(&coefficient_lock, key);
+	return err;
+}
+
+void sensor_calibration_imu_release_heated(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
+	heated_reserved = false;
+	k_spin_unlock(&coefficient_lock, key);
+}
+#endif
 
 static int submit_bias(const float a_bias[3], const float g_bias[3], bool persist_gyro, bool reset,
 		       uint16_t operation_id)
@@ -153,7 +187,7 @@ static int submit_bias(const float a_bias[3], const float g_bias[3], bool persis
 		pending.bias = true;
 		pending.matrix = false;
 		pending.persist_gyro = persist_gyro;
-		pending.clear_boot_offset = reset;
+		pending.clear_boot_offset = true;
 		pending.effect = reset ? SENSOR_CALIBRATION_FRAME_CHANGED : SENSOR_CALIBRATION_BIAS_CHANGED;
 		pending.operation_id = operation_id;
 	}
@@ -176,7 +210,7 @@ int sensor_calibration_reset_imu(void)
 static int submit_accel(const float matrix[4][3], enum sensor_calibration_effect effect,
 			uint16_t operation_id)
 {
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 	float zero[3] = {0};
 	if (!matrix || !v_finite(&matrix[0][0], 12)) {
 		return -EINVAL;
@@ -245,18 +279,17 @@ enum sensor_calibration_effect sensor_calibration_apply_pending(void)
 	fusion_stale |= effect != SENSOR_CALIBRATION_COEFFICIENTS_CHANGED;
 	pending.fusion_changed = effect != SENSOR_CALIBRATION_COEFFICIENTS_CHANGED;
 	pending.effect = SENSOR_CALIBRATION_UNCHANGED;
-#if CONFIG_SENSOR_USE_TCAL
-	if (clear_boot_offset) {
-		retained->bootCalState.doffset_valid = false;
-		memset(retained->bootCalState.doffset, 0, sizeof(retained->bootCalState.doffset));
-	}
-#else
-	(void)clear_boot_offset;
-#endif
 	pending.persist = true;
 	uint16_t operation_id = pending.operation_id;
 	cal_event_end(operation_id, CAL_OUTCOME_SUCCESS, CAL_PHASE_APPLIED, CAL_REASON_NONE);
 	k_spin_unlock(&coefficient_lock, key);
+#if CONFIG_SENSOR_USE_TCAL
+	if (clear_boot_offset) {
+		sensor_tcal_clear_doffset();
+	}
+#else
+	(void)clear_boot_offset;
+#endif
 	if (operation_id) {
 		tracker_events_notify();
 	}
@@ -284,7 +317,7 @@ void sensor_calibration_persist_pending(void)
 	k_spin_unlock(&coefficient_lock, key);
 	int err = 0;
 	if (bias) {
-#if !CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if !CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 		err = sys_write(MAIN_ACCEL_BIAS_ID, &retained->accelBias, next.accel_bias, sizeof(next.accel_bias));
 #endif
 		if (persist_gyro) {
@@ -334,6 +367,9 @@ void sensor_calibration_fusion_applied(void)
 
 void sensor_calibration_prepare_power_down(void)
 {
+#if CONFIG_SENSOR_TCAL_HEATED
+	(void)sensor_tcal_heated_abort(TCAL_HEATED_STOP_POWER_DOWN);
+#endif
 	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
 	closing = true;
 	k_spin_unlock(&coefficient_lock, key);
@@ -351,6 +387,9 @@ void sensor_calibration_prepare_power_down(void)
  * Live coefficients are unchanged, just as for the other reset-all runtime state. */
 void sensor_calibration_clear_begin(void)
 {
+#if CONFIG_SENSOR_TCAL_HEATED
+	sensor_tcal_heated_clear_begin();
+#endif
 	k_mutex_lock(&persistence_lock, K_FOREVER);
 	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
 	clearing = true;
@@ -371,6 +410,9 @@ void sensor_calibration_clear_end(void)
 	clear_event_pending = false;
 	k_spin_unlock(&coefficient_lock, key);
 	k_mutex_unlock(&persistence_lock);
+#if CONFIG_SENSOR_TCAL_HEATED
+	sensor_tcal_heated_clear_end();
+#endif
 	if (notify) {
 		tracker_events_notify();
 	}
@@ -380,7 +422,7 @@ void sensor_calibration_clear_end(void)
  * or per-sample matrix copy is needed. External readers use snapshot above. */
 void sensor_calibration_apply_accel(float a[3])
 {
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 	apply_BAinv(a, applied.accel_matrix);
 #else
 	(void)a;

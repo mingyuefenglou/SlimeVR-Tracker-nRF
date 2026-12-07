@@ -24,6 +24,14 @@
 #if CONFIG_THREAD_ANALYZER
 #include <zephyr/debug/thread_analyzer.h>
 #endif
+#if CONFIG_CUSTOMER_INFO
+#include "system/customer_info.h"
+#endif
+#if CONFIG_SENSOR_TCAL_HEATED
+#include "sensor/calibration/tcal_heated.h"
+#include "util.h"
+#include <errno.h>
+#endif
 
 #define USB_EXISTS 0
 #if CONFIG_USB_DEVICE_STACK_NEXT
@@ -955,7 +963,7 @@ static void print_sensor_detail(void)
 		test_mode_effective_tps()
 	);
 
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 	printk("\nAccelerometer matrix:\n");
 	for (int i = 0; i < 3; i++) {
 		printk(
@@ -1085,6 +1093,10 @@ static void print_battery(void)
 static void print_info(void)
 {
 	print_board();
+#if CONFIG_CUSTOMER_INFO
+	printk("\n");
+	customer_info_report(CUSTOMER_INFO_REPORT_CONSOLE_SUMMARY);
+#endif
 	printk("\n");
 	print_sensor_summary();
 	printk("\n");
@@ -1248,6 +1260,11 @@ static void print_button_help(void)
 #else
 	printk("  No sw0 button is defined for this board\n");
 #endif
+#if CONFIG_SENSOR_TCAL_HEATED && DT_NODE_HAS_PROP(DT_ALIAS(heater_button), gpios)
+	printk("  Heater button hold (3s):   Start heated T-Cal at %d C (release first)\n",
+	       CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C);
+	printk("                            Ignored during OTA or an active heated session\n");
+#endif
 	printk("\n");
 }
 
@@ -1256,6 +1273,9 @@ static void print_help(void)
 	printk("\n=== Available Commands ===\n\n");
 	printk("Device Information:\n");
 	printk("  info                       Get device information\n");
+#if CONFIG_CUSTOMER_INFO
+	printk("  customer                   Get manufacturing provenance details\n");
+#endif
 	printk("  sensor                     Get sensor rates and calibration detail\n");
 	printk("  uptime                     Get device uptime\n");
 	printk("  battery                    Get battery information\n");
@@ -1267,8 +1287,9 @@ static void print_help(void)
 	printk("  ledbright [0-100]           LED 全局亮度%%（一改全改，0=全灭，重启保持）\n");
 	printk("  ledmap [LEDx R|G|B ...]     LED 绑定：物理位 LED1/2/3 各是什么色（reset 回默认）\n");
 	printk("  calibrate                  Calibrate sensor ZRO\n");
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
-	printk("  6-side                     Calibrate 6-side accelerometer\n");
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
+	printk("  calibrate acc              Calibrate accelerometer (18 orientations)\n");
+	printk("  6-side                     Alias for calibrate acc\n");
 #endif
 	printk("  mag                        Show magnetometer status\n");
 	printk("  mag on|off                 Enable/disable magnetometer\n");
@@ -1284,6 +1305,9 @@ static void print_help(void)
 #if CONFIG_SENSOR_USE_TCAL
 	// Update the help string to show the new command set
 	printk("  tcal <on|off|status|dump|test temp|remove index|auto on|auto off> Temperature calibration\n");
+#if CONFIG_SENSOR_TCAL_HEATED
+	printk("  tcal heat <start [temp]|stop|status> Closed-loop heated calibration\n");
+#endif
 #endif
 	printk("\n");
 	printk("Connection:\n");
@@ -1315,7 +1339,10 @@ static void print_help(void)
 	printk("  stack                      Print thread and ISR stack high-water usage\n");
 #endif
 	printk("  help                       Show this help message\n");
-	printk("  debug [duration]           Start sensor debug mode at FIFO rate (1-60s, default 1s)\n");
+	printk(
+		"  debug [duration]           Start sensor debug mode at FIFO rate (1-%us, default 1s)\n",
+		SENSOR_DEBUG_MAX_DURATION_SEC
+	);
 	printk("  range                      Show sensor range statistics (min/max values)\n");
 	printk("  range reset                Reset sensor range statistics\n");
 #if CONFIG_VQF_BENCH
@@ -1324,7 +1351,7 @@ static void print_help(void)
 	printk("\n");
 	printk("Debug Commands:\n");
 	printk("  reset zro                  Reset ZRO calibration\n");
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 	printk("  reset acc                  Reset accelerometer calibration\n");
 #endif
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
@@ -1420,7 +1447,7 @@ static void cmd_reset_zro(void)
 	}
 }
 
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 static void cmd_reset_acc(void)
 {
 	int err = sensor_calibration_reset_accel();
@@ -1492,6 +1519,15 @@ static void console_cmd_info(size_t argc, char **argv)
 	ARG_UNUSED(argv);
 	print_info();
 }
+
+#if CONFIG_CUSTOMER_INFO
+static void console_cmd_customer(size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	customer_info_report(CUSTOMER_INFO_REPORT_CONSOLE_DETAILS);
+}
+#endif
 
 static void console_cmd_sensor(size_t argc, char **argv)
 {
@@ -1698,11 +1734,24 @@ static void console_cmd_ledmap(size_t argc, char **argv)
 	       color_names[next[0]], color_names[next[1]], color_names[next[2]]);
 }
 
+static void console_calibrate_acc(void)
+{
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
+	sensor_request_calibration_accel();
+#else
+	printk("Accelerometer calibration is disabled in this firmware.\n");
+#endif
+}
+
 static void console_cmd_calibrate(size_t argc, char **argv)
 {
-	ARG_UNUSED(argc);
-	ARG_UNUSED(argv);
-	sensor_request_calibration();
+	if (argc == 1) {
+		sensor_request_calibration();
+	} else if (argc == 2 && strcmp(argv[1], "acc") == 0) {
+		console_calibrate_acc();
+	} else {
+		printk("Usage: calibrate [acc]\n");
+	}
 }
 
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
@@ -1754,8 +1803,64 @@ static void console_cmd_sens(size_t argc, char **argv)
 #endif
 
 #if CONFIG_SENSOR_USE_TCAL
+#if CONFIG_SENSOR_TCAL_HEATED
+static void console_cmd_tcal_heat(size_t argc, char **argv)
+{
+	if (argc < 3 || argc > 4) {
+		printk("Error: Use: tcal heat <start [temp]|stop|status>\n");
+		return;
+	}
+	int err;
+	if (strcmp(argv[2], "start") == 0) {
+		float target = CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C;
+		if (argc == 4) {
+			char *end = NULL;
+			errno = 0;
+			target = strtof(argv[3], &end);
+			if (end == argv[3] || *end != '\0' || errno == ERANGE || !v_finite(&target, 1)) {
+				printk("Error: Heated T-Cal target must be a finite temperature in C\n");
+				return;
+			}
+		}
+		err = sensor_tcal_heated_start(target);
+	} else if (strcmp(argv[2], "stop") == 0 && argc == 3) {
+		err = sensor_tcal_heated_stop();
+	} else if (strcmp(argv[2], "status") == 0 && argc == 3) {
+		sensor_tcal_heated_report();
+		return;
+	} else {
+		printk("Error: Use: tcal heat <start [temp]|stop|status>\n");
+		return;
+	}
+	if (err) {
+		const char *reason;
+		switch (err) {
+		case -EBUSY: reason = "calibration or maintenance already owns the sensor"; break;
+		case -EAGAIN: reason = "sensor or fresh temperature not ready"; break;
+		case -ENOTSUP: reason = "required sensor or heater capability unavailable"; break;
+		case -ESHUTDOWN: reason = "sensor or power lifecycle admission closed"; break;
+		case -ENODEV: reason = "heater or external power unavailable"; break;
+		case -ENODATA: reason = "required sensor observations unavailable"; break;
+		case -EINVAL:
+		case -ERANGE: reason = "target temperature outside permitted range"; break;
+		case -EALREADY: reason = "session already completed or inactive"; break;
+		default: reason = "heater/session operation failed; inspect status"; break;
+		}
+		printk("Error: Heated T-Cal %s: %s (%d)\n", argv[2], reason, err);
+	}
+	/* A successful reservation is not a completed calibration or NVS save. */
+	sensor_tcal_heated_report();
+}
+#endif
+
 static void console_cmd_tcal(size_t argc, char **argv)
 {
+#if CONFIG_SENSOR_TCAL_HEATED
+	if (argc > 1 && strcmp(argv[1], "heat") == 0) {
+		console_cmd_tcal_heat(argc, argv);
+		return;
+	}
+#endif
 	char *arg = argc > 1 ? argv[1] : NULL;
 	char *arg2 = argc > 2 ? argv[2] : NULL;
 
@@ -1770,10 +1875,14 @@ static void console_cmd_tcal(size_t argc, char **argv)
 			printk("Error: Missing argument. Use: tcal <on|off|status|clear|dump|test temp|remove index|check|auto on|auto off|boot [on|off]>\n");
 		} else if (strcmp(subcmd, "on") == 0) {
 			sensor_tcal_set_enabled(true);
-			printk("T-Cal compensation enabled\n");
+			if (sensor_tcal_get_enabled()) {
+				printk("T-Cal compensation enabled\n");
+			}
 		} else if (strcmp(subcmd, "off") == 0) {
 			sensor_tcal_set_enabled(false);
-			printk("T-Cal compensation disabled (using static gyro bias)\n");
+			if (!sensor_tcal_get_enabled()) {
+				printk("T-Cal compensation disabled (using static gyro bias)\n");
+			}
 		} else if (strcmp(subcmd, "status") == 0) {
 			sensor_tcal_status();
 			printk(
@@ -1790,11 +1899,15 @@ static void console_cmd_tcal(size_t argc, char **argv)
 				printk("Error: Missing argument. Use: tcal auto <on|off>\n");
 			} else if (strcmp(auto_arg, "on") == 0) {
 				sensor_tcal_set_auto_calibration(true);
-				printk("T-Cal auto-calibration enabled. Device will auto-calibrate when resting.\n");
-				printk("Note: Sleep timeout will be prevented during auto-calibration mode.\n");
+				if (sensor_tcal_get_auto_calibration()) {
+					printk("T-Cal auto-calibration enabled. Device will auto-calibrate when resting.\n");
+					printk("Note: Sleep timeout will be prevented during auto-calibration mode.\n");
+				}
 			} else if (strcmp(auto_arg, "off") == 0) {
 				sensor_tcal_set_auto_calibration(false);
-				printk("T-Cal auto-calibration disabled.\n");
+				if (!sensor_tcal_get_auto_calibration()) {
+					printk("T-Cal auto-calibration disabled.\n");
+				}
 			} else {
 				printk("Error: Invalid argument '%s'. Use: tcal auto <on|off>\n", auto_arg);
 			}
@@ -1933,14 +2046,16 @@ static void console_cmd_tcal(size_t argc, char **argv)
 }
 #endif
 
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
-static void console_cmd_6_side(size_t argc, char **argv)
+static void console_cmd_calibrate_acc_alias(size_t argc, char **argv)
 {
-	ARG_UNUSED(argc);
+	if (argc != 1) {
+		printk("Usage: calibrate acc (or 6-side without arguments)\n");
+		return;
+	}
 	ARG_UNUSED(argv);
-	sensor_request_calibration_6_side();
+	printk("'6-side' is an alias; try 'calibrate acc' next time.\n");
+	console_calibrate_acc();
 }
-#endif
 
 static void console_cmd_mag(size_t argc, char **argv)
 {
@@ -1999,11 +2114,19 @@ static void console_cmd_mag(size_t argc, char **argv)
 				);
 			}
 		} else if (strcmp(subcmd, "clear") == 0) {
-			sensor_calibration_clear_mag(NULL, true);
-			printk("Magnetometer calibration cleared\n");
+			int err = sensor_calibration_clear_mag(NULL, true);
+			if (err) {
+				printk("Error: Magnetometer calibration clear rejected (%d)\n", err);
+			} else {
+				printk("Magnetometer calibration cleared\n");
+			}
 		} else if (strcmp(subcmd, "cal") == 0 || strcmp(subcmd, "calibrate") == 0) {
-			sensor_request_calibration_mag();
-			printk("Magnetometer calibration started\n");
+			int err = sensor_request_calibration_mag();
+			if (err) {
+				printk("Error: Magnetometer calibration request rejected (%d)\n", err);
+			} else {
+				printk("Magnetometer calibration requested\n");
+			}
 		} else {
 			printk("Usage: mag [on|off|clear|cal|auto <on|off>|debug <on|off>]\n");
 		}
@@ -2182,10 +2305,13 @@ static void console_cmd_debug(size_t argc, char **argv)
 	if (arg) {
 		char *endptr;
 		long dur = strtol(arg, &endptr, 10);
-		if (endptr != arg && *endptr == '\0' && dur >= 1 && dur <= 60) {
+		if (endptr != arg && *endptr == '\0' && dur >= 1 && dur <= (long)SENSOR_DEBUG_MAX_DURATION_SEC) {
 			duration = (uint32_t)dur;
 		} else {
-			printk("Invalid duration (1-60s). Using default 1 seconds.\n");
+			printk(
+				"Invalid duration (1-%us). Using default 1 seconds.\n",
+				SENSOR_DEBUG_MAX_DURATION_SEC
+			);
 		}
 	}
 	sensor_debug_start(duration);
@@ -2292,13 +2418,16 @@ static void console_cmd_reset(size_t argc, char **argv)
 	if (arg && strcmp(arg, "zro") == 0) {
 		cmd_reset_zro();
 	}
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
 	else if (arg && strcmp(arg, "acc") == 0) {
 		cmd_reset_acc();
 	}
 #endif
 	else if (arg && strcmp(arg, "mag") == 0) {
-		sensor_calibration_clear_mag(NULL, true);
+		int err = sensor_calibration_clear_mag(NULL, true);
+		if (err) {
+			printk("Error: Magnetometer calibration reset rejected (%d)\n", err);
+		}
 	}
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	else if (arg && strcmp(arg, "sens") == 0) {
@@ -2376,6 +2505,9 @@ static void console_cmd_test(size_t argc, char **argv)
 static const struct console_cmd console_cmds[] = {
 	{"help", console_cmd_help},
 	{"info", console_cmd_info},
+#if CONFIG_CUSTOMER_INFO
+	{"customer", console_cmd_customer},
+#endif
 	{"sensor", console_cmd_sensor},
 	{"uptime", console_cmd_uptime},
 	{"shutdown", console_cmd_shutdown},
@@ -2398,9 +2530,7 @@ static const struct console_cmd console_cmds[] = {
 #if CONFIG_SENSOR_USE_TCAL
 	{"tcal", console_cmd_tcal},
 #endif
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
-	{"6-side", console_cmd_6_side},
-#endif
+	{"6-side", console_cmd_calibrate_acc_alias},
 	{"mag", console_cmd_mag},
 	{"set", console_cmd_set},
 	{"pair", console_cmd_pair},

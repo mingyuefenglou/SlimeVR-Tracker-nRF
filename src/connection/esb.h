@@ -71,6 +71,11 @@ int esb_initialize(bool);
 void esb_deinitialize(void);
 /* Quiesce TX then re-init PTX (channel/NVS already applied in esb_initialize). */
 int esb_reinitialize(void);
+/* Channel control holds this boundary across storage and radio reinit. */
+void esb_channel_control_begin(void);
+void esb_channel_control_end(void);
+/* Connection-owner rendezvous service; true reserves this iteration. */
+bool esb_channel_search_poll(bool blocked);
 
 void esb_set_addr_discovery(void);
 void esb_set_addr_paired(void);
@@ -89,6 +94,15 @@ int esb_write(uint8_t *data, bool no_ack, size_t data_length);
  * force_resync bypasses admission for unslotted startup recovery. */
 int esb_write_ping(uint8_t *data, bool force_resync);
 
+/**
+ * Coherent, read-only status clock snapshot (both output pointers required).
+ * Always fills local_ticks with low32 local time in the fixed 32768 Hz domain.
+ * network_ticks defaults to local_ticks; true means a paired, error-free
+ * connection with valid runtime TDMA config and a fresh accepted time sync.
+ * A synchronized network_ticks value of zero is valid. No epoch unwrapping.
+ */
+bool esb_get_status_clock(uint32_t *local_ticks, uint32_t *network_ticks);
+
 #define PING_INTERVAL_MS 997
 // Ping/Pong types for ACK payload validation
 #define ESB_PING_TYPE 0xF0
@@ -105,7 +119,7 @@ int esb_write_ping(uint8_t *data, bool force_resync);
 #define ESB_PONG_FLAG_NORMAL 0x00
 #define ESB_PONG_FLAG_SHUTDOWN 0x01
 #define ESB_PONG_FLAG_CALIBRATE 0x02     // Trigger gyro/accel ZRO calibration
-#define ESB_PONG_FLAG_SIX_SIDE_CAL 0x03  // Trigger 6-point accelerometer calibration
+#define ESB_PONG_FLAG_CALIBRATE_ACC 0x03 // Trigger 18-orientation accelerometer calibration
 #define ESB_PONG_FLAG_MEOW 0x04          // Trigger meow output
 #define ESB_PONG_FLAG_SCAN 0x05          // Trigger sensor scan
 #define ESB_PONG_FLAG_MAG_CLEAR 0x06     // Clear magnetometer calibration
@@ -141,6 +155,7 @@ int esb_write_ping(uint8_t *data, bool force_resync);
 #define ESB_PONG_FLAG_SENS_AUTO 0x24        // Auto-calibrate gyro sensitivity
 #define ESB_PONG_FLAG_MAG_AUTO_ON 0x25      // Enable online magnetometer calibration
 #define ESB_PONG_FLAG_MAG_AUTO_OFF 0x26     // Disable online magnetometer calibration
+#define ESB_PONG_FLAG_TCAL_HEATED_START 0x27 // Request heated T-Cal with the configured default target
 #define ESB_PONG_FLAG_OTA_QUERY_INFO 0x30   // Request firmware info for ESB OTA
 #define ESB_PONG_FLAG_OTA_ABORT 0x31        // Abort ESB OTA update
 #define ESB_PONG_FLAG_OTA_SUPPRESS 0x32     // Suppress tracker during OTA (reduce poll rate)

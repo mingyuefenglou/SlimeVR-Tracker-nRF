@@ -186,6 +186,19 @@ static bool tdma_config_snapshot(
 		&& *total_slots > 0 && *slot_index < *total_slots;
 }
 
+int64_t tdma_status_clock_max_age_ms(void)
+{
+#if CONFIG_CONNECTION_TDMA
+	uint32_t pack;
+	uint8_t slot_index, total_slots, slot_ticks;
+	uint16_t frame_ticks;
+	if (tdma_config_snapshot(&pack, &slot_index, &total_slots, &slot_ticks, &frame_ticks)) {
+		return TDMA_SYNC_STALE_MS;
+	}
+#endif
+	return -1;
+}
+
 static bool tdma_data_frame_guarded(
 	uint64_t frame_number,
 	uint8_t slot_index,
@@ -287,7 +300,9 @@ static bool tdma_wait_for_data_admission(uint8_t reserve_ticks)
 		uint64_t target = target_frame * frame_ticks + slot_start + TDMA_SLOT_TARGET_OFFSET;
 		uint64_t own_ping_frame = frame_number - frame_number % period_frames
 			+ tdma_ping_phase_frame(slot_index, total_slots, period_frames);
-		if (own_ping_frame <= frame_number) {
+		/* The current frame's PING can still be ahead of us. Keep it as a
+		 * barrier so a data wait cannot sleep through that guarded window. */
+		if (own_ping_frame < frame_number) {
 			own_ping_frame += period_frames;
 		}
 		uint64_t own_ping_target = own_ping_frame * frame_ticks
@@ -509,6 +524,19 @@ bool tdma_is_enabled(void)
 #else
 	return false;
 #endif
+}
+
+bool tdma_admission_stalled(void)
+{
+	/* Every TDMA config is validated before it can enable admission, so a
+	 * missing runtime config is "not stalled" rather than a permanent stall. */
+	if (!atomic_get(&tdma_runtime_enabled)) {
+		return false;
+	}
+	/* Mirrors the refusal in tdma_wait_for_data_admission(): without receiver
+	 * time there is no slot to wait for, so admission fails immediately. */
+	int64_t sync_age = esb_get_sync_age_ms();
+	return sync_age < 0 || sync_age > TDMA_SYNC_STALE_MS;
 }
 
 void tdma_update_config(uint8_t slot_index, uint8_t total_slots, uint8_t slot_ticks, uint8_t epoch)

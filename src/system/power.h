@@ -49,4 +49,11 @@ bool sys_diag_wom_usb_bypass_set(bool enable);
 bool sys_diag_wom_usb_bypass_get(void);
 #endif
 
+#if CONFIG_SENSOR_TCAL_HEATED
+/* Physical inputs only; never inferred from battery voltage/debounced status. */
+bool heater_external_power_present(void);
+/* Lock-free admission check: false once a physical power transition starts. */
+bool heater_power_ready(void);
+#endif
+
 #endif

@@ -15,7 +15,6 @@
 #define LOG_WRN(...) ((void)0)
 #define LOG_ERR(...) ((void)0)
 #define CONFIG_BUILD_OUTPUT_UF2 1
-#define CONFIG_SENSOR_USE_TCAL 0
 #define CONFIG_DELAY_SLEEP_ON_STATUS 1
 #define ADAFRUIT_BOOTLOADER 0
 #define CONFIG_DISABLE_SENSOR_GPIOS_ON_SHUTDOWN 0
@@ -37,14 +36,41 @@
 #define CONFIG_ACTIVE_TIMEOUT_THRESHOLD 15000
 #define CONFIG_SLEEP_ON_ACTIVE_TIMEOUT 1
 #define SYS_STATUS_CALIBRATION_RUNNING 1
-static bool test_active, calibration_active, ota_suppressed, usb_active;
+#define SYS_STATUS_CONNECTION_ERROR 2
+#define USER_SHUTDOWN_ENABLED 1
+#define CONFIG_CONNECTION_TIMEOUT_DELAY 60000
+#define TX_ERROR_THRESHOLD 5
+static bool shutdown_requested, connection_error;
+static int ping_failures;
+static int64_t connection_error_start_time, pair_start_time;
+static void set_status(int status, bool value) { assert(status == SYS_STATUS_CONNECTION_ERROR); connection_error = value; }
+#if CONFIG_SENSOR_USE_TCAL
+static unsigned accum_resets;
+static void sensor_tcal_lock(void) {}
+static void sensor_tcal_unlock(void) {}
+static void tcal_accum_request_reset(void) { accum_resets++; }
+static void sensor_boot_cal_reset(void) {}
+static void sensor_request_fusion_reset(void) {}
+#if CONFIG_SENSOR_TCAL_HEATED
+static bool maintenance_busy;
+static int sensor_calibration_maintenance_begin(void) { return maintenance_busy ? -EBUSY : 0; }
+static void sensor_calibration_maintenance_end(void) {}
+#define printk(...) ((void)0)
+#endif
+#endif
+static bool test_active, calibration_active, ota_suppressed;
+/* nini：USB 通讯中（调参/日志会话）不自动睡眠——生产 usb_comms_active() 判 SYS_STATUS_SERIAL_ACTIVE，
+ * 这里以可控布尔量 usb_active 代替（USB veto 用例需要）。 */
+static bool usb_active;
+static bool usb_comms_active(void) { return usb_active; }
+#if CONFIG_SENSOR_TCAL_HEATED
+static bool heated_pending;
+static bool sensor_tcal_heated_busy(void) { return heated_pending; }
+#endif
 static atomic_t main_suspended;
 static int64_t last_data_time, last_suspend_attempt_time;
 static bool test_mode_get(void) { return test_active; }
-static bool get_status(int status) { (void)status; return calibration_active; }
-/* nini：USB 通讯中（调参/日志会话）不自动睡眠——生产代码里的判定是
- * get_status(SYS_STATUS_SERIAL_ACTIVE)，这里以可控布尔量代替。 */
-static bool usb_comms_active(void) { return usb_active; }
+static bool get_status(int status) { return status == SYS_STATUS_CONNECTION_ERROR ? connection_error : calibration_active; }
 #define ADAFRUIT_DFU_MAGIC_UF2_RESET 0x57
 static struct { uint32_t GPREGRET; } power_registers;
 #define NRF_POWER (&power_registers)
@@ -57,6 +83,14 @@ static bool finish_during_preparation;
 static bool observe_abort_clear;
 static int abort_gap_observations;
 static unsigned notices, shutdown_prepares;
+static bool shutdown_allowed;
+static int suspend_result, shutdown_result, sensor_shutdown_calls;
+static int main_imu_suspend(void) { return suspend_result; }
+static int sensor_shutdown(void) { sensor_shutdown_calls++; return shutdown_result; }
+static unsigned ram_launches;
+#if OTA_USE_RAM_ENGINE
+static void ota_launch_ram_engine(void) { ram_launches++; }
+#endif
 static uint8_t notice_phase, notice_detail, wom_pin;
 static bool link_ready = true;
 static bool esb_ready(void) { return link_ready; }
@@ -97,8 +131,11 @@ bool esb_ota_is_active(void);
 static int prepare_upgrade(void);
 
 static bool connection_get_ota_suppressed(void) { return ota_suppressed; }
-static void configure_system_off(void)
+static bool configure_system_off(void)
 {
+	if (!shutdown_allowed) {
+		return false;
+	}
 	assert(notices > 0);
 	int64_t lead = now_ms - notice_log[notices - 1].time;
 	assert(lead >= (notice_phase == POWER_WILL_WOM ?
@@ -109,6 +146,7 @@ static void configure_system_off(void)
 	unsigned before_cancel = notices;
 	sys_cancel_WOM();
 	assert(notices == before_cancel);
+	return true;
 }
 static void sys_flush_warm(void) {}
 static void sensor_calibration_online_mag_cold_start(void) {}
@@ -205,6 +243,23 @@ static void fixture(void)
 	wom_planned = wom_announced = wom_ready_timeout_initialized = false;
 	wom_deadline = wom_commit_at = wom_ready_timeout = wom_last_eligible = 0;
 	test_active = calibration_active = ota_suppressed = usb_active = false;
+	shutdown_requested = connection_error = false;
+	ping_failures = 0;
+	connection_error_start_time = pair_start_time = 0;
+#if CONFIG_SENSOR_USE_TCAL
+	atomic_set(&tcal_auto_calibration_enabled, false);
+	accum_resets = 0;
+#if CONFIG_SENSOR_TCAL_HEATED
+	maintenance_busy = false;
+#endif
+#endif
+	shutdown_allowed = true;
+	suspend_result = shutdown_result = sensor_shutdown_calls = 0;
+	ram_launches = 0;
+#if CONFIG_SENSOR_TCAL_HEATED
+	heated_pending = false;
+	atomic_set(&heater_power_terminal, 0);
+#endif
 	atomic_set(&main_suspended, 0);
 	sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
 	sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
@@ -539,6 +594,25 @@ static void stale_generation_and_veto(void)
 		assert(physical_offs == 0 && notice_phase == POWER_WOM_CANCELLED);
 	}
 }
+#if CONFIG_SENSOR_TCAL_HEATED
+static void pending_heat_veto(void)
+{
+	/* Reservation alone must veto physical WoM, before worker status exists. */
+	fixture(); memset(&ota, 0, sizeof(ota));
+	assert(sys_plan_WOM(false, now_ms + 5000) == 0);
+	for (int i = 0; i < 50; i++) {
+		now_ms += 100;
+		assert(sys_plan_WOM(false, wom_deadline) == 0);
+	}
+	heated_pending = true;
+	power_iteration();
+	assert(physical_offs == 0 && notice_phase == POWER_WOM_CANCELLED);
+	assert(heater_power_ready());
+	/* Sensor policy cannot quietly downshift ODR while the request is pending. */
+	sensor_update_sensor_state(true);
+	assert(sensor_mode == SENSOR_SENSOR_MODE_LOW_NOISE);
+}
+#endif
 
 static void wom_supersession_and_failure(void)
 {
@@ -688,9 +762,144 @@ static void ramp_anchor_tracks_due_attempts(void)
 	assert(physical_offs == 1);
 }
 #endif
+static void failed_shutdown_keeps_power(void)
+{
+	for (int reboot = 0; reboot < 2; reboot++) {
+		fixture(); memset(&ota, 0, sizeof(ota));
+		shutdown_allowed = false;
+		assert((reboot ? sys_request_system_reboot() : sys_request_system_off()) == 0);
+		power_iteration();
+		assert(physical_offs == 0 && physical_reboots == 0 && shutdown_prepares == 0);
+#if CONFIG_SENSOR_TCAL_HEATED
+		assert(!heater_power_ready());
+#endif
+		shutdown_allowed = true;
+		power_iteration();
+		assert(physical_reboots == reboot && physical_offs == !reboot);
+	}
+}
+
+
+static void ota_requires_safe_sensor_shutdown(void)
+{
+	fixture();
+	suspend_result = -EIO;
+	assert(ota_suspend_and_ready(4096, 64) == -EIO);
+	assert(ota.state == OTA_STATE_ERROR && ota.error_code == OTA_STATUS_ERROR);
+	assert(sensor_shutdown_calls == 0 && ram_launches == 0);
+
+	fixture();
+	shutdown_result = -ETIMEDOUT;
+	assert(ota_suspend_and_ready(4096, 64) == -ETIMEDOUT);
+	assert(ota.state == OTA_STATE_ERROR && ota.error_code == OTA_STATUS_ERROR);
+	assert(sensor_shutdown_calls == 1 && ram_launches == 0);
+
+	fixture();
+	assert(ota_suspend_and_ready(4096, 64) == 0);
+	assert(sensor_shutdown_calls == 1);
+#if OTA_USE_RAM_ENGINE
+	assert(ota.state == OTA_STATE_RECEIVING && ram_launches == 1);
+#else
+	assert(ota.state == OTA_STATE_READY && ram_launches == 0);
+#endif
+}
+
+static void tcal_sleep_policy(void)
+{
+	/* A deliberate local/remote collection session must not require test mode. */
+	fixture(); memset(&ota, 0, sizeof(ota));
+	now_ms = CONFIG_CONNECTION_TIMEOUT_DELAY + CONFIG_ACTIVE_TIMEOUT_DELAY + 10000;
+	esb_remote_cmd_tcal_auto_on();
+	assert(!test_mode_get());
+#if CONFIG_SENSOR_USE_TCAL
+	assert(sensor_tcal_get_auto_calibration());
+	sensor_update_sensor_state(true);
+	assert(sensor_mode == SENSOR_SENSOR_MODE_LOW_NOISE && !wom_planned);
+#endif
+	ping_failures = TX_ERROR_THRESHOLD;
+	connection_error_start_time = pair_start_time = 1;
+	lost_link_timeout();
+#if CONFIG_SENSOR_USE_TCAL
+	assert(!shutdown_requested);
+	pairing_timeout();
+	assert(!shutdown_requested);
+	esb_remote_cmd_tcal_auto_off();
+	assert(!sensor_tcal_get_auto_calibration() && accum_resets == 1);
+	lost_link_timeout();
+#else
+	esb_remote_cmd_tcal_auto_off();
+#endif
+	assert(shutdown_requested); /* disabled feature / auto off restores timeout */
+	power_iteration();
+	assert(physical_offs == 1);
+
+	fixture(); memset(&ota, 0, sizeof(ota));
+	now_ms = CONFIG_CONNECTION_TIMEOUT_DELAY + 1;
+	esb_remote_cmd_tcal_auto_on();
+#if CONFIG_SENSOR_USE_TCAL
+	pairing_timeout();
+	assert(!shutdown_requested);
+	sensor_tcal_set_auto_calibration(false);
+#endif
+	pairing_timeout();
+	assert(shutdown_requested);
+	power_iteration();
+	assert(physical_offs == 1);
+
+#if CONFIG_SENSOR_USE_TCAL
+	/* Ordinary explicit shutdown and the owner's battery/dock safety path win. */
+	for (int safety = 0; safety < 2; safety++) {
+		fixture(); memset(&ota, 0, sizeof(ota));
+		sensor_tcal_set_auto_calibration(true);
+		if (safety) {
+			assert(sys_system_off());
+		} else {
+			assert(sys_request_system_off() == 0);
+			power_iteration();
+		}
+		assert(physical_offs == 1);
+	}
+#if IMU_INT_EXISTS
+	for (int forced = 0; forced < 2; forced++) {
+		fixture(); memset(&ota, 0, sizeof(ota));
+		assert(sys_plan_WOM(forced, now_ms + 5000) == 0);
+		uint32_t generation;
+		enum sys_power_request claimed = power_request_begin(&power_requests, &generation);
+		sensor_tcal_set_auto_calibration(true);
+		assert(!wom_planned && notice_phase == POWER_WOM_CANCELLED);
+		assert(sys_WOM(forced, generation));
+		power_request_finish(&power_requests, claimed, generation, true);
+		for (int i = 0; i < 100; i++) {
+			now_ms += 1000;
+			sensor_update_sensor_state(true);
+			power_iteration();
+			assert(!wom_planned && physical_offs == 0);
+			assert(sensor_mode == SENSOR_SENSOR_MODE_LOW_NOISE);
+		}
+		/* Even a stale producer's new forced plan cannot bypass final veto. */
+		assert(sys_plan_WOM(forced, now_ms) == 0);
+		power_iteration();
+		assert(!wom_planned && physical_offs == 0);
+		sensor_tcal_set_auto_calibration(false);
+		assert(sensor_tcal_get_enabled()); /* compensation alone is not a veto */
+		sensor_update_sensor_state(true);
+		assert(wom_planned);
+		idle_until(now_ms + 5000);
+		assert(physical_offs == 1);
+	}
+#endif
+#if CONFIG_SENSOR_TCAL_HEATED
+	fixture(); memset(&ota, 0, sizeof(ota));
+	maintenance_busy = true;
+	sensor_tcal_set_auto_calibration(true);
+	assert(!sensor_tcal_get_auto_calibration());
+#endif
+#endif
+}
 
 int main(void)
 {
+	tcal_sleep_policy();
 	activation_with_competitor(SYS_POWER_REQ_NONE, 0);
 	for (int phase = 0; phase < 4; phase++) {
 		activation_with_competitor(SYS_POWER_REQ_SYSTEM_OFF, phase);
@@ -702,8 +911,13 @@ int main(void)
 	recovery_after_preparation_failure();
 	abort_preserves_recovery_ownership();
 	physical_shutdown_wins();
+	failed_shutdown_keeps_power();
+	ota_requires_safe_sensor_shutdown();
 	power_notices();
 #if IMU_INT_EXISTS
+#if CONFIG_SENSOR_TCAL_HEATED
+	pending_heat_veto();
+#endif
 	sensor_deadlines_and_cancellation();
 	readiness_cancel_and_rearm();
 	stale_generation_and_veto();

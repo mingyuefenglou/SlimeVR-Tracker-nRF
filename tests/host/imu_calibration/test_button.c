@@ -77,6 +77,8 @@ static void set_led(int pattern, int priority)
 	assert(pattern >= 0 && pattern < SYS_LED_PATTERN_COUNT);
 	led_counts[pattern]++;
 }
+/* merged system.c（3637549f）在 sys_user_shutdown 调 led_shutdown——测试替身（我方 led.c 的关机屏障） */
+static void led_shutdown(void) {}
 static void watchdog_register_thread(int channel, int timeout) { (void)channel; (void)timeout; }
 static void watchdog_feed(int channel) { (void)channel; feeds++; }
 static void reboot_counter_write(int value) { (void)value; }

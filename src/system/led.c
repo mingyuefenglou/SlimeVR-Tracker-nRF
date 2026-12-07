@@ -730,6 +730,30 @@ static void led_channels_apply(void)
 
 static bool led_any_on;
 
+/* nini：关机/睡前关全部 LED——供 shutdown 线程调用（非 ISR / 非 LED worker）。
+ * 上游 led_shutdown 是「黑屏+断电」阻塞屏障；我方三通道设计用「置关机标志 + 清所有 pattern 槽 +
+ * led_channels_apply 落全黑 + 沿用 led_suspend() 关断路径（PWM suspend + led_en 拉低）」实现等价语义。
+ * LED 线程看到标志后不再 resume/渲染，避免关机后又被 led_wake_sem 唤醒而重新点亮。
+ * 调用点均为「已提交」的关机/重启路径（configure_system_off / sys_user_shutdown），系统即将 SYSTEMOFF/复位。 */
+static atomic_t led_shutting_down;
+
+void led_shutdown(void)
+{
+	atomic_set(&led_shutting_down, 1);
+	/* 清所有 pattern 槽（含 oneshot 反馈）→ 全黑；last_value 置 0 → led_channels_apply 落 0 占空 */
+	for (int prio = 0; prio < SYS_LED_PATTERN_DEPTH; prio++) {
+		led_patterns[prio] = SYS_LED_PATTERN_OFF;
+	}
+	for (int ch = 0; ch < LED_CH_COUNT; ch++) {
+		chans[ch].pattern = SYS_LED_PATTERN_OFF;
+		chans[ch].last_value = 0;
+	}
+	led_channels_apply();
+	led_suspend();
+	/* 若 LED 线程正阻塞在全暗睡眠，唤醒它去看到关机标志（它随后保持挂起、不 resume） */
+	k_sem_give(&led_wake_sem);
+}
+
 static void led_thread(void)
 {
 	// 开机从 retained 恢复显示偏好（0xFF=未初始化 → 默认日常/80%/恒等绑定）
@@ -750,6 +774,12 @@ static void led_thread(void)
 	}
 	led_resume(); // 进线程即确保 PWM 设备 ACTIVE（命脉）
 	while (1) {
+		if (atomic_get(&led_shutting_down)) {
+			/* 关机中：保持挂起，不再渲染/恢复（系统即将 SYSTEMOFF/复位） */
+			led_suspend();
+			k_sem_take(&led_wake_sem, K_FOREVER);
+			continue;
+		}
 		uint32_t min_step = 100;
 		for (int ch = 0; ch < LED_CH_COUNT; ch++) {
 			enum sys_led_pattern p = resolve_channel(ch);
@@ -773,6 +803,9 @@ static void led_thread(void)
 		if (!on) {
 			led_suspend();
 			k_sem_take(&led_wake_sem, K_FOREVER); // 全暗睡眠：计数信号量，无丢唤醒
+			if (atomic_get(&led_shutting_down)) {
+				continue; // 关机中：不 resume，回循环顶保持挂起
+			}
 			led_resume(); // 命脉：唤醒后 PWM 必须回 ACTIVE
 			continue;     // 醒来重新评估（含伪唤醒——give 先于 take 的计数场景）
 		}

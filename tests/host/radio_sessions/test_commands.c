@@ -5,6 +5,11 @@
 #include <string.h>
 #include <errno.h>
 #include <setjmp.h>
+#include <math.h>
+#ifndef CONFIG_SENSOR_TCAL_HEATED
+#define CONFIG_SENSOR_TCAL_HEATED 0
+#endif
+#define CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C 44
 #define CONFIG_CONNECTION_OVER_HID 0
 #define USER_SHUTDOWN_ENABLED 0
 #define ESB_ST_PAIRING 0
@@ -29,9 +34,16 @@ static uint8_t received_metadata_mask, received_metadata_chunk, received_sens_au
 static uint16_t received_metadata_token, received_sens_auto_revolutions;
 static bool metadata_echo_pending;
 static uint32_t received_channel_value;
+static uint32_t executing_channel_value, applied_channel;
+static unsigned channel_calls;
+static int channel_control_set(int channel) { applied_channel = channel; ++channel_calls; return 0; }
 static float received_sens_data[3];
 static struct { uint8_t data[13], length; } rx_payload = {.length = 13};
 static uint16_t sys_get_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
+static uint32_t sys_get_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
 static void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_t token) {}
 static inline unsigned irq_lock(void) { return 0; }
 static inline void irq_unlock(unsigned key) {}
@@ -93,6 +105,16 @@ static int sys_request_system_off(void)
     shutdown_calls++;
     return shutdown_calls <= reject_count ? -EBUSY : 0;
 }
+static unsigned heated_calls;
+static int heated_result;
+#if CONFIG_SENSOR_TCAL_HEATED
+static int sensor_tcal_heated_start(float target)
+{
+    assert(isfinite(target) && target == CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C);
+    heated_calls++;
+    return heated_result;
+}
+#endif
 #include "commands.inc"
 
 static void run_shutdown(unsigned rejected)
@@ -110,6 +132,29 @@ static void run_shutdown(unsigned rejected)
     assert(shutdown_calls == rejected + 1);
     assert(acked_remote_command == ESB_PONG_FLAG_SHUTDOWN);
     assert(now_ms - start > 10000);
+}
+
+static void run_heated_request(int result)
+{
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    heated_calls = 0;
+    heated_result = result;
+    receive_control(ESB_PONG_FLAG_TCAL_HEATED_START);
+    now_ms += 100;
+    feeds = 0;
+    stop_after = 3;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_TCAL_HEATED_START);
+    assert(heated_calls == (CONFIG_SENSOR_TCAL_HEATED ? 1U : 0U));
+    /* Busy/OTA refusal must not become a delayed start after conditions clear,
+     * even if the receiver repeats its PONG before observing the echo. */
+    heated_result = 0;
+    receive_control(ESB_PONG_FLAG_TCAL_HEATED_START);
+    now_ms += 100;
+    feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(heated_calls == (CONFIG_SENSOR_TCAL_HEATED ? 1U : 0U));
+    assert(acked_remote_command == ESB_PONG_FLAG_TCAL_HEATED_START);
 }
 int main(void)
 {
@@ -139,5 +184,33 @@ int main(void)
     assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
     assert(!inject_stop);
     puts("commands: rejected shutdown retries, accepted shutdown keeps feeding; batch rejection propagates");
+    run_heated_request(0);
+    run_heated_request(-EBUSY);
+    run_heated_request(-ENOTSUP);
+    puts("commands: heated start consumed once, including refusal and disabled feature");
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    memset(&rx_payload.data[8], 0, 4);
+    rx_payload.data[11] = 51;
+    receive_control(ESB_PONG_FLAG_SET_CHANNEL);
+    uint32_t generation = remote_command_generation;
+    assert(received_channel_value == 51);
+    now_ms += 100; feeds = 0; stop_after = 3;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(channel_calls == 1 && applied_channel == 51);
+    assert(acked_remote_command == ESB_PONG_FLAG_SET_CHANNEL);
+    receive_control(ESB_PONG_FLAG_SET_CHANNEL);
+    assert(remote_command_generation == generation);
+    rx_payload.data[11] = 100;
+    receive_control(ESB_PONG_FLAG_SET_CHANNEL);
+    assert(received_channel_value == 100 && remote_command_generation == generation + 1);
+    now_ms += 100; feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(channel_calls == 2 && applied_channel == 100);
+    rx_payload.data[11] = 0;
+    receive_control(ESB_PONG_FLAG_SET_CHANNEL);
+    assert(received_channel_value == 0 && remote_command_generation == generation + 2);
+    now_ms += 100; feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(channel_calls == 3 && applied_channel == 0);
     return 0;
 }

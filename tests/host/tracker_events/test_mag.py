@@ -49,6 +49,7 @@ PRELUDE = r'''
 #define SYS_LED_PATTERN_FLASH 3
 #define SYS_LED_PATTERN_ONESHOT_PROGRESS 4
 #define SYS_LED_PATTERN_ONESHOT_COMPLETE 5
+#define SYS_LED_PATTERN_CAL_PROGRESS 6 /* nini：磁校准红→绿进度 pattern（cal_mag.c 用） */
 #define WDT_CHANNEL_CALIBRATION 0
 #define MAIN_MAG_BIAS_ID 1
 #define LOG_INF(...) ((void)0)
@@ -60,6 +61,7 @@ static struct { float magBAinv[4][3]; } storage;
 static typeof(storage) *retained = &storage;
 static bool running, admission, inject_motion;
 static int led, mag_wait_error, solver_error;
+static volatile uint16_t led_cal_progress; /* nini：磁校准进度全局（cal_mag.c 写） */
 static int64_t now;
 static unsigned reads, pose_limit, motion_retries, ends, commits, solver_calls, token_reads;
 static uint8_t outcome, reason, phase, completion_reason, pending_phase;
@@ -166,23 +168,23 @@ int main(void) {
 
     reset_case(); inject_motion=true;
     float matrix[4][3]; int captured=0;
-    assert(sensor_6_sideBias(matrix,&captured) == -3);
+    assert(sensor_calibration_collect_accel_poses(matrix,&captured) == -3);
     assert(captured == 6 && motion_retries == 1 && ends == 0 && token_reads == 1);
 
     reset_case(); pose_limit=5;
-    sensor_calibrate_6_side();
+    sensor_calibrate_accel();
     assert(ends == 1 && outcome == CAL_OUTCOME_FAILED && reason == CAL_REASON_INSUFFICIENT_SAMPLES);
     assert(commits == 0 && solver_calls == 0);
 
     reset_case(); pose_limit=6;
-    sensor_calibrate_6_side();
+    sensor_calibrate_accel();
     assert(ends == 0 && commits == 1 && solver_calls == 1);
     assert(pending_operation == current_operation && completion_reason == CAL_REASON_PARTIAL);
     /* Applying belongs to imu_calibration's independently tested frame owner;
      * the pose wrapper may queue a partial candidate, never complete it here. */
 
     reset_case(); pose_limit=6; solver_error=-EDOM;
-    sensor_calibrate_6_side();
+    sensor_calibrate_accel();
     assert(ends == 1 && outcome == CAL_OUTCOME_FAILED && reason == CAL_REASON_FIT_ERROR);
     assert(commits == 0);
     puts("manual MAG timeout recovery / 18-pose retry and partial handoff: PASS");
@@ -205,8 +207,8 @@ def main():
         function(util,"v_diff_mag"), function(util,"v_epsilon"),
         function(mag,"magneto_reset"), function(mag,"magneto_min_dir_range"), HELPERS,
         function(mag,"manual_finish"), function(mag,"sensor_calibrate_mag"),
-        function(bias,"isAccRest"), function(mag,"sensor_6_sideBias"),
-        function(imu,"imu_step"), function(imu,"imu_failed"), function(imu,"sensor_calibrate_6_side"), TESTS,
+        function(bias,"isAccRest"), function(mag,"sensor_calibration_collect_accel_poses"),
+        function(imu,"imu_step"), function(imu,"imu_failed"), function(imu,"sensor_calibrate_accel"), TESTS,
     ))
     with tempfile.TemporaryDirectory(prefix="cal-mag-events-") as directory:
         path = Path(directory)

@@ -1499,6 +1499,19 @@ static bool connection_send_tracker_event(void)
 	return true;
 }
 
+/* A packet refused by ESB admission is rebuilt from the live snapshot and
+ * retried. Retrying a millisecond later is only useful while TDMA can still
+ * admit soon: with receiver time missing or stale every attempt is refused
+ * before the ESB FIFO, and that tight retry turned a receiver outage into
+ * ~800 hopeless writes per second for as long as it lasted. */
+#define SEND_RETRY_MS 1
+#define SEND_RETRY_STALLED_MS 10
+
+static uint32_t connection_send_retry_ms(void)
+{
+	return tdma_admission_stalled() ? SEND_RETRY_STALLED_MS : SEND_RETRY_MS;
+}
+
 static int64_t connection_next_deadline_ms(int64_t now)
 {
 	int64_t deadline = now + 1000; /* bounded fallback */
@@ -1603,12 +1616,34 @@ void connection_thread(void)
 			ping_interval_ms = PING_INTERVAL_MS;
 		}
 
+		/* Collection lifetime is independent of transport admission: channel
+		 * search, PING retries and OTA can all bypass the sending path. */
+		if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
+			if (connection_raw_collection_active()) {
+				if (dc_conn_error_start == 0) {
+					dc_conn_error_start = now;
+				} else if (now - dc_conn_error_start > 60000) {
+					connection_set_data_collection(false);
+					connection_set_data_collection_batch(false, 0);
+					test_mode_set(false);
+					dc_conn_error_start = 0;
+					LOG_WRN("Data collection auto-stopped (connection error for 60s)");
+				}
+			}
+		} else {
+			dc_conn_error_start = 0;
+		}
+
 		if (!radio_ready && !hid_ready) {
 			k_msleep(100);
 			continue;
 		}
 
 		esb_process_ota_rx_queue();
+		if (esb_channel_search_poll(ota_suppressed)) {
+			k_msleep(5);
+			continue;
+		}
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 		radio_capture_process();
 #endif
@@ -1720,23 +1755,11 @@ void connection_thread(void)
 				}
 			}
 
-			/* Connection-loss shutdown is independent of metadata repair. */
+			/* Disconnected radios must not send collection or sensor data. */
 			if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
-				if (connection_raw_collection_active()) {
-					if (dc_conn_error_start == 0) {
-						dc_conn_error_start = now;
-					} else if (now - dc_conn_error_start > 60000) {
-						connection_set_data_collection(false);
-						connection_set_data_collection_batch(false, 0);
-						test_mode_set(false);
-						dc_conn_error_start = 0;
-						LOG_WRN("Data collection auto-stopped (connection error for 60s)");
-					}
-				}
 				k_msleep(100);
 				continue;
 			}
-			dc_conn_error_start = 0;
 
 			/* Raw streams yield one admission to a due event; test mode may
 			 * only carry events on its scheduled real pose packet. */
@@ -1826,7 +1849,7 @@ void connection_thread(void)
 				}
 				composite_commit_timestamps(&builder);
 			} else {
-				k_msleep(1);
+				k_msleep(connection_send_retry_ms());
 			}
 			continue;
 		}
@@ -1848,7 +1871,7 @@ void connection_thread(void)
 			if (send_composite_or_single(&builder, primary)) {
 				composite_commit_timestamps(&builder);
 			} else {
-				k_msleep(1);
+				k_msleep(connection_send_retry_ms());
 			}
 			continue;
 		}
