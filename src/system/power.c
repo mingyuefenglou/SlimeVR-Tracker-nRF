@@ -446,9 +446,17 @@ bool sys_WOM_manual_pending(void)
 	return pending;
 }
 
+/* nini：USB 通讯中（CDC 串口会话活跃 = DTR 电平）不自动睡眠——调参/看日志场景不被踢。
+ * SYS_STATUS_SERIAL_ACTIVE 由 usb.c 按 DTR 置位，串口程序开着即恒真，与有无数据往来无关。 */
+static bool usb_comms_active(void)
+{
+	return get_status(SYS_STATUS_SERIAL_ACTIVE) != 0;
+}
+
 static bool sys_wom_vetoed(void)
 {
 	bool veto = esb_ota_is_active() || connection_get_ota_suppressed() ||
+		usb_comms_active() || /* nini：USB 通讯中（调参/日志会话）不自动睡眠 */
 		connection_get_data_collection() || connection_get_data_collection_batch() ||
 		test_mode_get() || get_status(SYS_STATUS_CALIBRATION_RUNNING) || main_imu_is_suspended();
 #if CONFIG_SENSOR_USE_TCAL

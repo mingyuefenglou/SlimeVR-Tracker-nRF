@@ -55,6 +55,16 @@ static void retained_defaults(uint64_t now)
 	retained->tcal_enabled = true;
 #endif
 	retained->rf_channel = 0xFF;
+	/* nini：watchdog_state 之后的字段不在上面 memset 范围内，须显式给默认。
+	 * error_reboot：有效魔数 + 计数 0（error_monitor.c boot-loop 守卫）。
+	 * LED 偏好：memset 后全 0 = 亮度全灭/绑定全 R 皆非预期，须显式默认。 */
+	retained->error_reboot.magic = ERROR_REBOOT_STATE_MAGIC;
+	retained->error_reboot.count = 0;
+	retained->led_mode = 0;    /* LED_MODE_DAILY */
+	retained->led_bright = 25; /* 默认 25%（数值=全域最大亮度/满刻度图案峰顶占空） */
+	retained->led_bind[0] = 0; /* LED1=R */
+	retained->led_bind[1] = 1; /* LED2=G */
+	retained->led_bind[2] = 2; /* LED3=B */
 	retained->uptime_latest = now;
 	retained->battery_uptime_latest = now;
 }

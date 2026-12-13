@@ -20,6 +20,19 @@
 #define FIFO_MULT_I2C 0.00075f
 #define FIFO_MULT_SPI 0.0001f
 
+/* nini：ICM-42686 滤波档（仅 42686 变体；按陀螺 500Hz 实际 ODR 选定）。
+ * UI 低通 0x52=0x35：accel ODR/8≈62Hz、gyro ODR/16≈31Hz（DS 默认约 20Hz 同量级）。
+ * 陀螺 AAF（bank1 GYRO_CONFIG_STATIC3/4/5）：复位 DELT=63→3979Hz≈无抗混叠；
+ * 取 DELT=5/DELTSQR=25/BITSHIFT=10 → 3dB BW≈213Hz（§5.3 表）。⚠️ 低于奈奎斯特 250Hz；
+ * betaflight 的 258Hz 档（DELT=6）按 8kHz 采样定，照抄会越界——AAF 是绝对频率非相对档。 */
+#define ICM42686_UI_FILT_VALUE 0x35
+#define ICM42686_AAF_DELT 5
+#define ICM42686_AAF_DELTSQR 25
+#define ICM42686_AAF_BITSHIFT 10
+#define ICM42686_GYRO_CONFIG_STATIC3 0x0C
+#define ICM42686_GYRO_CONFIG_STATIC4 0x0D
+#define ICM42686_GYRO_CONFIG_STATIC5 0x0E
+
 LOG_MODULE_REGISTER(ICM426XX, LOG_LEVEL_DBG);
 
 #include "icm426xx_io.h"
@@ -133,6 +146,31 @@ static int init(struct icm426xx_state *state, bool fifo_inertial_bits, float clo
 	if (clock_rate > 0) {
 		state->clock_scale = clock_rate / 32000.0f;
 		err |= set_clkin(true);
+	}
+	if (fifo_inertial_bits) {
+		/* nini：ICM-42686 滤波配置（fifo_inertial_bits 即 42686 变体标记；42688 保持上游默认）。
+		 * 必须在双传感器 OFF 窗口写（PWR_MGMT0 尚未写过，DS §12.9）。前提：陀螺 ODR 400→芯片
+		 * 向上取整 500Hz（奈奎斯特 250Hz）。⚠️ 40608 与 42686 同地址不同带宽表（差 4 倍），严禁互抄。 */
+		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM42688_GYRO_ACCEL_CONFIG0,
+								  ICM42686_UI_FILT_VALUE); // 0x52=0x35：accel ODR/8、gyro ODR/16
+		uint8_t ui_filt_rb = 0;
+		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, ICM42688_GYRO_ACCEL_CONFIG0, &ui_filt_rb);
+		LOG_INF("ICM42686 UI filter 0x52 readback = 0x%02X (wrote 0x35 => accel ODR/8, gyro ODR/16)", ui_filt_rb);
+
+		/* 陀螺 AAF（bank1 GYRO_CONFIG_STATIC3/4/5）：复位 DELT=63≈无抗混叠；
+		 * DELT=5/DELTSQR=25/BITSHIFT=10 → 3dB BW≈213Hz（DS §5.3）。必须 < 奈奎斯特 250Hz。 */
+		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM42688_REG_BANK_SEL, 0x01);
+		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM42686_GYRO_CONFIG_STATIC3, ICM42686_AAF_DELT & 0x3F);
+		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM42686_GYRO_CONFIG_STATIC4, ICM42686_AAF_DELTSQR & 0xFF);
+		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM42686_GYRO_CONFIG_STATIC5,
+								  ((ICM42686_AAF_BITSHIFT & 0x0F) << 4) | ((ICM42686_AAF_DELTSQR >> 8) & 0x0F));
+		uint8_t aaf_rb[3] = {0};
+		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, ICM42686_GYRO_CONFIG_STATIC3, &aaf_rb[0]);
+		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, ICM42686_GYRO_CONFIG_STATIC4, &aaf_rb[1]);
+		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, ICM42686_GYRO_CONFIG_STATIC5, &aaf_rb[2]);
+		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM42688_REG_BANK_SEL, 0x00);
+		LOG_INF("ICM42686 gyro AAF readback = DELT 0x%02X DELTSQR 0x%02X%02X (wrote 5/0x19/10 => 3dB BW ~213Hz)",
+			aaf_rb[0], aaf_rb[2] & 0x0F, aaf_rb[1]);
 	}
 	invalidate_odr(state);
 	err |= update_odr(state, accel_period_s, gyro_period_s, accel_actual_period_s, gyro_actual_period_s);

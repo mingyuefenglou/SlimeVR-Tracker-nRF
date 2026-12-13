@@ -147,9 +147,23 @@ struct retained_data {
 		uint32_t total_wdt_resets;     // Cumulative WDT reset count (for debugging)
 		uint32_t build_timestamp;      // Independent of the main CRC
 	} watchdog_state;
+
+	// nini：错误自愈重启状态（跨 error 重启保留，CRC 外）——error_monitor.c 的 boot-loop 守卫
+	struct {
+		uint32_t magic;   // 校验魔数 ERROR_REBOOT_STATE_MAGIC
+		uint8_t count;    // 连续错误触发重启次数（≥ERRMON_MAX_REBOOTS 停自愈）
+	} error_reboot;
+
+	// nini：LED 显示偏好（CRC 外：改动不失效校准数据）
+	uint8_t led_mode;    // 分配表：0=日常（呼吸族） 1=调试（闪烁族）
+	uint8_t led_bright;  // 全局亮度百分比（0-100）
+	uint8_t led_bind[3]; // 物理位 LED1/2/3 各是什么色（0=R 1=G 2=B，须为排列）
 };
 
 #define WATCHDOG_CHANNEL_UNKNOWN UINT8_MAX
+
+/* nini：error_reboot 状态校验魔数（"ERSH" = Error Self-Heal） */
+#define ERROR_REBOOT_STATE_MAGIC 0x45525348
 
 /* Up to 4 KB of retained data allowed right now.
  */

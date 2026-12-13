@@ -1747,6 +1747,45 @@ static void console_cmd_scan(size_t argc, char **argv)
 	}
 }
 
+// nini：IMUCLK（pwmclock，32.768kHz）控制：on=强制开 / off=强制关 / auto=恢复按探测
+// 自动（42688/42686/45686/45688 开，40608/LSM6 不开）；无参=显示当前状态。
+// 切换后建议执行 scan 重初始化（驱动需以 clock_rate=32768 重跑 init 才切 CLKIN
+// 模式）；CLKIN 是否真正生效看启动日志里驱动的探活结果（失败自动回退内部时钟）。
+static void console_cmd_pwmclock(size_t argc, char **argv)
+{
+	char *arg = argc > 1 ? argv[1] : NULL;
+
+	if (arg == NULL || strcmp(arg, "status") == 0) {
+		static const char *mode_names[] = {"auto", "force-on", "force-off"};
+		enum sensor_clock_user_mode mode = sys_sensor_clock_get_user_mode();
+		printk("pwmclock: mode=%s enabled=%d rate=%.0fHz\n",
+		       mode_names[mode],
+		       sys_sensor_clock_is_applied(),
+		       (double)sys_sensor_clock_last_rate());
+		printk("  (auto 规则：探测到 ICM-42688/42686/45686/45688 开启；其余不开。\n");
+		printk("   时钟生效验证见启动日志 CLKIN 探活，或示波器测 P0.02。)\n");
+	} else if (strcmp(arg, "on") == 0) {
+		sys_sensor_clock_set_user_mode(SENSOR_CLOCK_FORCE_ON);
+		float rate = 0;
+		int err = sys_sensor_clock_apply(true, &rate);
+		if (err) {
+			printk("pwmclock: force-on FAILED (err=%d) — 检查 dts pwmclock 节点/P0.02\n", err);
+		} else {
+			printk("pwmclock: forced ON (%.0fHz)。建议执行 scan 使驱动切换 CLKIN 模式。\n", (double)rate);
+		}
+	} else if (strcmp(arg, "off") == 0) {
+		sys_sensor_clock_set_user_mode(SENSOR_CLOCK_FORCE_OFF);
+		float rate = 0;
+		sys_sensor_clock_apply(false, &rate);
+		printk("pwmclock: forced OFF。建议执行 scan 使驱动回退内部时钟。\n");
+	} else if (strcmp(arg, "auto") == 0) {
+		sys_sensor_clock_set_user_mode(SENSOR_CLOCK_AUTO);
+		printk("pwmclock: auto 模式已恢复（按探测结果决定，执行 scan 生效）。\n");
+	} else {
+		printk("Error: unknown argument '%s'. Use 'pwmclock [on|off|auto|status]'.\n", arg);
+	}
+}
+
 static void console_calibrate_acc(void)
 {
 #if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
@@ -2590,6 +2629,7 @@ static const struct console_cmd console_cmds[] = {
 	{"reboot", console_cmd_reboot, CONSOLE_MUTATION, 1, 1, NULL},
 	{"battery", console_cmd_battery, CONSOLE_QUERY, 1, 7, NULL},
 	{"scan", console_cmd_scan, CONSOLE_MUTATION, 1, 1, NULL},
+	{"pwmclock", console_cmd_pwmclock, CONSOLE_MUTATION, 1, 2, "Usage: pwmclock [on|off|auto|status]\n"},
 	{"calibrate", console_cmd_calibrate, CONSOLE_MUTATION, 1, 2, "Usage: calibrate [acc]\n"},
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	{"sens", console_cmd_sens, CONSOLE_MUTATION, 2, 7,
