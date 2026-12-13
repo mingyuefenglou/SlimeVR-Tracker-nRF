@@ -47,6 +47,14 @@ config SENSOR_DRV_LSM6DSV
 	default y if !SENSOR_IMU_DRIVERS_MINIMAL
 	default n
 
+config SENSOR_DRV_ICM40608
+	bool "ICM40608"
+	default y if !SENSOR_IMU_DRIVERS_MINIMAL
+	default n
+	help
+	  ICM-40608 (DS-000251): ICM-426xx register family but 16-byte FIFO only,
+	  +/-16g/+/-2000dps max and no CLKIN. Separate driver, see ICM40608.h.
+
 endmenu
 
 menu "Magnetometer drivers"

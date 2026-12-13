@@ -1,0 +1,283 @@
+// Copyright (c) 2024 Nordic Semiconductor ASA
+// SPDX-License-Identifier: Apache-2.0
+
+// 板级设备树：nini_slimevr_uf2 ——【追踪器 tracker】（nRF52833 QDAA）
+// nini 板级文件（上游 jitingcn 仓不含；同 vendor 目录下的 nini_slimevr_mag_uf2 是上一代双灯板）。
+// 与旧板 nini_slimevr_mag_uf2 的硬件差异：
+//   ① 三颗 LED 为【共阴】接法（高电平点亮），新增绿灯：
+//      红 P0.09 / 绿 P0.10 / 蓝 P0.20（上板实测订正史：初版红绿写反→换 LED 红蓝对调→再换 LED 红绿对调→又换 LED 红绿再对调），
+//      全部 GPIO_ACTIVE_HIGH、PWM_POLARITY_NORMAL，不用 GPIO_OPEN_DRAIN 与 nordic,invert；
+//   ② P0.18 接 nRF 的 nRESET（UICR gpio-as-nreset），不再是普通 GPIO/按键；
+//   ③ 板载 32.768kHz 晶振（LFXO 走应用 Kconfig CLOCK_USE_LFXO，默认开，无需 dts 配置）；
+//   ④ 磁力计为 QMC5883P（I2C 0x2C），dts 侧仍为通用 i2c-device 占位。
+// 其余引脚（SW0/INT/CHG/STDBY/PWR/SPI3/I2C0/IMUCLK）与旧板一致。
+//
+// LED 描述符：上游 led_hw.c 以 zephyr,user 的 led-capability/pwms/led-channel-colors 为准
+// （tri-discrete = 三颗独立离散灯；colors 取值 1=红 2=绿 3=蓝 4=琥珀 5=白，供行为引擎把
+// 「红=错误/绿=正常」映射到对应物理通道）。pwmleds/leds 节点与别名仅作硬件文档保留。
+
+/dts-v1/;
+#include <nordic/nrf52833_qdaa.dtsi>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/gpio/nordic-nrf-gpio.h>
+#include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
+
+
+&pinctrl {
+	spi3_default: spi3_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_MISO, 0, 28)>,
+				<NRF_PSEL(SPIM_MOSI, 0, 29)>,
+				<NRF_PSEL(SPIM_SCK, 0, 30)>;
+		};
+	};
+
+	spi3_sleep: spi3_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_MISO, 0, 28)>,
+				<NRF_PSEL(SPIM_MOSI, 0, 29)>,
+				<NRF_PSEL(SPIM_SCK, 0, 30)>;
+			low-power-enable;
+		};
+	};
+
+	i2c0_default: i2c0_default {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 0, 17)>,
+				<NRF_PSEL(TWIM_SCL, 0, 15)>;
+			bias-disable;
+		};
+	};
+
+	i2c0_sleep: i2c0_sleep {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 0, 17)>,
+				<NRF_PSEL(TWIM_SCL, 0, 15)>;
+			bias-disable;
+			low-power-enable;
+		};
+	};
+
+	/* IMUCLK：P0.02 输出 32768Hz（pwmclock 节点，PWM0 ch0）。默认关闭，
+	 * 由固件 pwmclock 门控按需开启。 */
+	pwm0_default: pwm0_default {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 0, 2)>;
+			nordic,drive-mode = <NRF_DRIVE_D0S1>;
+		};
+	};
+
+	pwm0_sleep: pwm0_sleep {
+		group1 {
+			psels = <NRF_PIN_DISCONNECTED>;
+			low-power-enable;
+		};
+	};
+
+	/* 三色 LED（共阴，高电平点亮）：红 P0.09(ch0) / 蓝 P0.20(ch1) / 绿 P0.10(ch2)。
+	 * 共阴接法：输出高电平点亮 → 不用 nordic,invert；点亮电平用高驱动 S0H1。 */
+	pwm1_default: pwm1_default {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 0, 9)>,
+				<NRF_PSEL(PWM_OUT1, 0, 20)>,
+				<NRF_PSEL(PWM_OUT2, 0, 10)>;
+			nordic,drive-mode = <NRF_DRIVE_S0H1>;
+		};
+	};
+
+	pwm1_sleep: pwm1_sleep {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 0, 9)>,
+				<NRF_PSEL(PWM_OUT1, 0, 20)>,
+				<NRF_PSEL(PWM_OUT2, 0, 10)>;
+			low-power-enable;
+		};
+	};
+};
+
+
+/ {
+	model = "nini_slimevr_uf2";
+	compatible = "nini_slimevr_uf2";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,console = &cdc_acm_uart0;
+		zephyr,shell-uart = &cdc_acm_uart0;
+	};
+
+	pwmleds {
+		compatible = "pwm-leds";
+		/* 色序：pwm-led0=红 / pwm-led1=绿 / pwm-led2=蓝（硬件文档；上游 LED 引擎不用这些别名）。 */
+		pwm_led0: pwm_led_0 {
+			pwms = <&pwm1 0 PWM_MSEC(1) PWM_POLARITY_NORMAL>; /* 红灯=P0.09 */
+		};
+		pwm_led1: pwm_led_1 {
+			pwms = <&pwm1 2 PWM_MSEC(1) PWM_POLARITY_NORMAL>; /* 绿灯=P0.10 */
+		};
+		pwm_led2: pwm_led_2 {
+			pwms = <&pwm1 1 PWM_MSEC(1) PWM_POLARITY_NORMAL>; /* 蓝灯=P0.20 */
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		/* 色序：led0=红 P0.09 / led1=绿 P0.10 / led2=蓝 P0.20。共阴：GPIO_ACTIVE_HIGH。 */
+		led0: led_0 {
+			gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>;
+		};
+		led1: led_1 {
+			gpios = <&gpio0 10 GPIO_ACTIVE_HIGH>;
+		};
+		led2: led_2 {
+			gpios = <&gpio0 20 GPIO_ACTIVE_HIGH>;
+		};
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+		button0: button_0 {
+			gpios = <&gpio0 4 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Push button switch 0";
+		};
+	};
+
+	aliases {
+		sw0 = &button0;
+		led0 = &led0;
+		led1 = &led1;
+		led2 = &led2;
+		pwm-led0 = &pwm_led0;
+		pwm-led1 = &pwm_led1;
+		pwm-led2 = &pwm_led2;
+		watchdog0 = &wdt;
+	};
+
+	pwmclock: pwmclock {
+		compatible = "pwm-clock";
+		#clock-cells = <1>;
+		pwms = <&pwm0 0 PWM_HZ(32768) PWM_POLARITY_NORMAL>;
+	};
+
+	battery-divider {
+		compatible = "voltage-divider";
+		status = "okay";
+		io-channels = <&adc 12>; /* Measure VDDHDIV5 */
+		output-ohms = <1>;
+		full-ohms = <5>;
+	};
+
+	zephyr,user {
+		/* 上游 LED 引擎描述符（led_hw.c）：三颗独立离散 PWM 灯，通道顺序 红/绿/蓝。
+		 * colors 取值 1=红 2=绿 3=蓝；weights 为各通道占空权重（暂均分，Phase 2 灯语调优再按
+		 * 电气差异压红）。brightness-limit 2500 = 单通道峰顶 25%（沿我方原默认峰值，防红刺眼）。 */
+		led-capability = "tri-discrete";
+		pwms = <&pwm1 0 PWM_MSEC(1) PWM_POLARITY_NORMAL>,
+			<&pwm1 2 PWM_MSEC(1) PWM_POLARITY_NORMAL>,
+			<&pwm1 1 PWM_MSEC(1) PWM_POLARITY_NORMAL>;
+		led-channel-colors = <1 2 3>;
+		led-channel-weights = <10000 10000 10000>;
+		led-brightness-limit-pptt = <2500>;
+
+		int0-gpios = <&gpio0 3 0>;
+		chg-gpios = <&gpio0 11 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		stby-gpios = <&gpio0 5 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		/* LDO-EN：P1.09，高电平开（关机由 power.c 拉低断电）。
+		 * ⚠️ 只允许写 pwr-gpios——绝不能写成 ldo-gpios（那是 nRF 稳压器档位，
+		 * sys_system_off 会把它拉高，方向正好相反）。 */
+		pwr-gpios = <&gpio1 9 (GPIO_ACTIVE_HIGH | NRF_GPIO_DRIVE_H0H1)>;
+		/* clk-gpios = <&gpio0 2 GPIO_OPEN_DRAIN>; */
+	};
+};
+
+&reg1 {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+&adc {
+	status = "okay";
+};
+
+&gpiote {
+	status = "okay";
+};
+
+&gpio0 {
+    status = "okay";
+};
+
+&gpio1 {
+    status = "okay";
+};
+
+zephyr_udc0: &usbd {
+	compatible = "nordic,nrf-usbd";
+	status = "okay";
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
+
+&nfct {
+	status = "disabled";
+};
+
+&uicr {
+	nfct-pins-as-gpios;
+	/* P0.18 接 nRESET（板上硬件复位键/测试点），让出 GPIO 功能。
+	 * DFU 双击进 bootloader 用 SW0（P0.04），见固件侧配置。 */
+	gpio-as-nreset;
+};
+
+&wdt {
+	status = "okay";
+};
+
+&pwm0 {
+	status = "okay";
+	pinctrl-0 = <&pwm0_default>;
+	pinctrl-1 = <&pwm0_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&pwm1 {
+	status = "okay";
+	pinctrl-0 = <&pwm1_default>;
+	pinctrl-1 = <&pwm1_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&spi3 {
+	status = "okay";
+	compatible = "nordic,nrf-spim";
+	pinctrl-0 = <&spi3_default>;
+	pinctrl-1 = <&spi3_sleep>;
+	pinctrl-names = "default", "sleep";
+	max-frequency = <DT_FREQ_M(24)>;
+	cs-gpios = <&gpio0 31 GPIO_ACTIVE_LOW>;
+
+	imu_spi: imu_spi@0 {
+		compatible = "vnd,spi-device";
+		spi-max-frequency = <DT_FREQ_M(24)>;
+		label = "imu-spi";
+		reg = <0>;
+	};
+};
+
+&i2c0 {
+	compatible = "nordic,nrf-twim";
+	status = "okay";
+	zephyr,concat-buf-size = <1023>;
+	zephyr,flash-buf-max-size = <1023>;
+	clock-frequency = <I2C_BITRATE_FAST>;
+	pinctrl-0 = <&i2c0_default>;
+	pinctrl-1 = <&i2c0_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	mag: mag@0 {
+		compatible = "i2c-device";
+		label = "mag";
+		reg = <0>;
+	};
+};

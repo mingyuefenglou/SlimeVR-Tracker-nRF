@@ -37,7 +37,7 @@ LOG_MODULE_DECLARE(sensor_scan, LOG_LEVEL_INF);
 	(SLIME_DRV1(CONFIG_SENSOR_DRV_ICM42688) + SLIME_DRV1(CONFIG_SENSOR_DRV_ICM42686)                                   \
 	 + SLIME_DRV1(CONFIG_SENSOR_DRV_ICM45686)                                                                         \
 	 + SLIME_DRV1(CONFIG_SENSOR_DRV_LSM6DSM) + SLIME_DRV1(CONFIG_SENSOR_DRV_LSM6DSO)                                   \
-	 + SLIME_DRV1(CONFIG_SENSOR_DRV_LSM6DSV))
+	 + SLIME_DRV1(CONFIG_SENSOR_DRV_LSM6DSV) + SLIME_DRV1(CONFIG_SENSOR_DRV_ICM40608))
 
 #define SENSOR_MAG_DRV_COUNT                                                                                           \
 	(SLIME_DRV1(CONFIG_SENSOR_DRV_AK09940) + SLIME_DRV1(CONFIG_SENSOR_DRV_BMM150)                                      \
@@ -59,7 +59,8 @@ LOG_MODULE_DECLARE(sensor_scan, LOG_LEVEL_INF);
 // survives gating. *_addr_count must equal the number of emitted groups.
 #define SLIME_IMU_GROUP_A                                                                                              \
 	(IS_ENABLED(CONFIG_SENSOR_DRV_ICM45686) || IS_ENABLED(CONFIG_SENSOR_DRV_ICM42686)                                   \
-	 || IS_ENABLED(CONFIG_SENSOR_DRV_ICM42688) || SLIME_IMU_KEEP_UNIMPL)
+	 || IS_ENABLED(CONFIG_SENSOR_DRV_ICM42688) || IS_ENABLED(CONFIG_SENSOR_DRV_ICM40608)                               \
+	 || SLIME_IMU_KEEP_UNIMPL)
 #define SLIME_IMU_GROUP_B                                                                                              \
 	(IS_ENABLED(CONFIG_SENSOR_DRV_LSM6DSM) || IS_ENABLED(CONFIG_SENSOR_DRV_LSM6DSO)                                    \
 	 || IS_ENABLED(CONFIG_SENSOR_DRV_LSM6DSV) || SLIME_IMU_KEEP_UNIMPL)
@@ -105,7 +106,8 @@ const char *dev_imu_names[SENSOR_DEV_IMU_COUNT]
 	   "LSM6DSO",
 	   "LSM6DST",
 	   "LSM6DSV",
-	   "LSM6DSV16B/ISM330BX"};
+	   "LSM6DSV16B/ISM330BX",
+	   "ICM-40608"};
 const sensor_imu_t *sensor_imus[SENSOR_DEV_IMU_COUNT] = {
 	&sensor_imu_none, // will not implement, too low quality
 	&sensor_imu_none, // BMI270: reserved historical ID, no driver
@@ -162,7 +164,12 @@ const sensor_imu_t *sensor_imus[SENSOR_DEV_IMU_COUNT] = {
 	&sensor_imu_none,
 #endif
 #if IS_ENABLED(CONFIG_SENSOR_DRV_LSM6DSV)
-	&sensor_imu_lsm6dsv // compatible with driver
+	&sensor_imu_lsm6dsv, // compatible with driver
+#else
+	&sensor_imu_none,
+#endif
+#if IS_ENABLED(CONFIG_SENSOR_DRV_ICM40608)
+	&sensor_imu_icm40608 // ICM-40608（nini 注入）
 #else
 	&sensor_imu_none
 #endif
@@ -218,7 +225,8 @@ static const uint8_t i2c_dev_imu_id[] = {
 	0xE7, // ICM45686, ICM45688
 #endif
 	// reg 0x75
-	(SLIME_IMU_KEEP_UNIMPL * 3 + IS_ENABLED(CONFIG_SENSOR_DRV_ICM42686) + IS_ENABLED(CONFIG_SENSOR_DRV_ICM42688) * 2),
+	(SLIME_IMU_KEEP_UNIMPL * 3 + IS_ENABLED(CONFIG_SENSOR_DRV_ICM42686) + IS_ENABLED(CONFIG_SENSOR_DRV_ICM42688) * 2
+	 + IS_ENABLED(CONFIG_SENSOR_DRV_ICM40608)),
 #if SLIME_IMU_KEEP_UNIMPL
 	0x68,
 	0x70,
@@ -230,6 +238,9 @@ static const uint8_t i2c_dev_imu_id[] = {
 #if IS_ENABLED(CONFIG_SENSOR_DRV_ICM42688)
 	0x47,
 	0xDB, // ICM42688-P, ICM42688-V
+#endif
+#if IS_ENABLED(CONFIG_SENSOR_DRV_ICM40608)
+	0x39, // ICM40608
 #endif
 #endif // SLIME_IMU_GROUP_A
 #if SLIME_IMU_GROUP_B
@@ -278,6 +289,9 @@ static const int i2c_dev_imu[] = {
 #endif
 #if IS_ENABLED(CONFIG_SENSOR_DRV_ICM42688)
 	IMU_ICM42688, IMU_ICM42688, // ICM-42688-P, ICM-42688-V
+#endif
+#if IS_ENABLED(CONFIG_SENSOR_DRV_ICM40608)
+	IMU_ICM40608,
 #endif
 #endif // SLIME_IMU_GROUP_A
 #if SLIME_IMU_GROUP_B

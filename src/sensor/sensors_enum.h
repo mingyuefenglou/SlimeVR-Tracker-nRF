@@ -133,7 +133,8 @@ enum dev_imu {
 	IMU_LSM6DSO,
 	IMU_LSM6DST,
 	IMU_LSM6DSV,
-	IMU_ISM330BX  // LSM6DSV16B/ISM330BX
+	IMU_ISM330BX, // LSM6DSV16B/ISM330BX
+	IMU_ICM40608  // ICM-40608（nini 注入：DS-000251，16 字节 FIFO，无 CLKIN）——必须保持末位（枚举序号即 raw sensor ID）
 };
 
 enum dev_mag {
