@@ -10,30 +10,29 @@ CONFIG_SLIMEVR_USB_DEVICE_PRODUCT="NiNi_Unicorn & MINGYUE Smol SlimeVR Tracker"
 CONFIG_BATTERY_USE_REG_BUCK_MAPPING=y
 CONFIG_SENSOR_ROTATION_0=y
 
-# ODR：⚠️ 上游 tip 把加计 ODR 范围限到 [1,200]（默认 100），我方原 400 不再合法。
-# 暂取合法上限 200（最小偏离；ICM45686 驱动加计 UI 低通=ODR/4 → 50Hz）。是否对齐上游默认
-# 100 待拍板（P1 诊断曾怀疑加计 400——上游默认 100 的 4 倍采样——致静息难进，未 A/B 验证）。
+# ODR：加计 100 = 上游默认（2026-12-14 用户拍板）。上游 tip 把加计范围限到 [1,200]，我方原 400
+# 不再合法；ICM45686 驱动加计 UI 低通=ODR/4 → 25Hz（原 400 时 ≈100Hz，是上游默认的 4 倍采样
+# 带宽；P1 诊断曾怀疑它致静息难进，未 A/B 验证——ODR 值只改运行时采样率，不占 flash）。
 # 陀螺仍 400：本板 ICM-45688 走 45686 驱动，其码表（ICM45686.c odr_hz）有 400 档 → 实际
 # 400Hz；ICM-42x/40608 码表无 400 档 → 向上取整 500Hz（VQF 按驱动回报的 actual_time 步进），
-# 40608/42686 的陀螺 AAF 档位以 500Hz 为前提选定（213Hz < 奈奎斯特 250Hz）——改陀螺 ODR
-# 须重算滤波档。
-CONFIG_SENSOR_ACCEL_ODR=200
+# 42686 的陀螺 AAF 档位以 500Hz 为前提选定（213Hz < 奈奎斯特 250Hz）——改陀螺 ODR 须重算
+# 滤波档（42x/40608 驱动已在本板关闭，见下）。
+CONFIG_SENSOR_ACCEL_ODR=100
 CONFIG_SENSOR_GYRO_ODR=400
 # 磁力计 100Hz：QMC5883P 推荐工作点（Normal 模式电流随 ODR 上涨，200Hz 徒增功耗）
 CONFIG_SENSOR_MAG_ODR=100
 
-# 传感器驱动白名单（MINIMAL + 按需逐款开启；红线不关：校准/VQF/TCAL）
+# 传感器驱动白名单（MINIMAL + 按需逐款开启；红线不关：校准/VQF/TCAL）。
+# 2026-12-14 用户拍板裁剪：本板硬件 = ICM-45688（走 ICM45686 驱动）+ QMC5883P，
+# ICM42688/ICM42686/ICM40608/QMC6309/MMC5603NJ 五款关闭（实测 431608B→422832B，-8776B）。
+# 保留 LSM6DSV/QMC5883L/MMC5983MA 属备料兼容；以后要支持某款改回 =y 即可
+#（ICM40608 驱动默认 n，须在此显式开启才会编入）。
 CONFIG_SENSOR_IMU_DRIVERS_MINIMAL=y
 CONFIG_SENSOR_MAG_DRIVERS_MINIMAL=y
-CONFIG_SENSOR_DRV_ICM42688=y
-CONFIG_SENSOR_DRV_ICM42686=y
 CONFIG_SENSOR_DRV_ICM45686=y
 CONFIG_SENSOR_DRV_LSM6DSV=y
-CONFIG_SENSOR_DRV_ICM40608=y
 CONFIG_SENSOR_DRV_QMC5883L=y
 CONFIG_SENSOR_DRV_QMC5883P=y
-CONFIG_SENSOR_DRV_QMC6309=y
-CONFIG_SENSOR_DRV_MMC5603NJ=y
 CONFIG_SENSOR_DRV_MMC5983MA=y
 
 #generate for adafruit uf2 bootloader flashing
