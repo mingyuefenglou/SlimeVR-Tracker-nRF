@@ -921,3 +921,15 @@ config RELAY_IRQ_DIAGNOSTICS
 config RELAY_RUNTIME_LAYOUT
     bool
     default y
+
+# nini：dev 诊断开关（restdump / resttrace / wombypass），默认 n——正式固件零痕迹、不占 flash。
+# 只能经 -Dapp_EXTRA_CONF_FILE=<app>/nini_diag.conf 在构建时开启（不写进 prj.conf）。
+config NINI_DIAG
+    bool "nini dev diagnostics (restdump / resttrace / wombypass)"
+    default n
+    help
+        Debug-only console trace commands for the NiNi_Slime_5883 bring-up
+        (sensor rest evidence, 9D/6D yaw, mag feed, WOM veto state).
+        Off by default: release firmware must not contain these commands.
+        Enable only through an extra conf fragment at build time
+        (-Dapp_EXTRA_CONF_FILE=<app>/nini_diag.conf), never via prj.conf.
