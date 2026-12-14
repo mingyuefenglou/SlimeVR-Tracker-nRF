@@ -28,6 +28,8 @@ const sensor_imu_t sensor_imu_icm45686 = {.init = modeled_init};
 const sensor_imu_t sensor_imu_lsm6dsm = {.init = modeled_init};
 const sensor_imu_t sensor_imu_lsm6dso = {.init = modeled_init};
 const sensor_imu_t sensor_imu_lsm6dsv = {.init = modeled_init};
+/* nini：ICM-40608 与其他受驱动门控的型号一样，在此建模；仅在启用它的配置里被选中。 */
+const sensor_imu_t sensor_imu_icm40608 = {.init = modeled_init};
 
 
 static const char *current_case = "identity";
@@ -75,6 +77,8 @@ static const struct identity identities[] = {
 	{IMU_LSM6DST,  16,  0, &sensor_imu_none},
 	{IMU_LSM6DSV,  17, 13, DRIVER_IF(CONFIG_SENSOR_DRV_LSM6DSV, sensor_imu_lsm6dsv)},
 	{IMU_ISM330BX, 18, 13, DRIVER_IF(CONFIG_SENSOR_DRV_LSM6DSV, sensor_imu_lsm6dsv)},
+	/* nini：ICM-40608 追加于末位（raw slot 19，服务器无对应常量 → SVR_IMU_UNKNOWN=0，与旧分支 default 一致） */
+	{IMU_ICM40608, 19, SVR_IMU_UNKNOWN, DRIVER_IF(CONFIG_SENSOR_DRV_ICM40608, sensor_imu_icm40608)},
 };
 
 #define KEEP_UNIMPLEMENTED (!IS_ENABLED(CONFIG_SENSOR_IMU_DRIVERS_MINIMAL))
@@ -112,6 +116,7 @@ static const struct scan_row rows[] = {
 	{"LSM6DST",        0x6A, 0x0F, 0x6D, IMU_LSM6DST, KEEP_UNIMPLEMENTED},
 	{"LSM6DSV",        0x6A, 0x0F, 0x70, IMU_LSM6DSV, IS_ENABLED(CONFIG_SENSOR_DRV_LSM6DSV)},
 	{"ISM330BX",       0x6A, 0x0F, 0x71, IMU_ISM330BX, IS_ENABLED(CONFIG_SENSOR_DRV_LSM6DSV)},
+	{"ICM40608",       0x68, 0x75, 0x39, IMU_ICM40608, IS_ENABLED(CONFIG_SENSOR_DRV_ICM40608)},
 };
 
 static const struct device host_i2c_bus;
@@ -187,8 +192,8 @@ int spi_transceive_dt(const struct spi_dt_spec *spec, const struct spi_buf_set *
 
 static void check_identities(void)
 {
-	CHECK(ARRAY_SIZE(identities) == 19);
-	CHECK(SENSOR_DEV_IMU_COUNT == 19);
+	CHECK(ARRAY_SIZE(identities) == 20);
+	CHECK(SENSOR_DEV_IMU_COUNT == 20);
 	for (size_t i = 0; i < ARRAY_SIZE(identities); ++i) {
 		const struct identity *identity = &identities[i];
 		CHECK(identity->enum_id == identity->raw_slot);

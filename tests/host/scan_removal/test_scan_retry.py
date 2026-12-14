@@ -21,6 +21,14 @@ static unsigned sleeps, stop_after, healthy, suspend;
 static unsigned pending_at, resume_at;
 #define LOG_ERR(...) ((void)0)
 #define LOG_WRN(...) ((void)0)
+#define LOG_INF(...) ((void)0)
+/* nini：scan 后按实际 IMU 决策 IMUCLK（sensor.c 调 imu_needs_ext_clock + sys_sensor_clock_apply）——桩。 */
+static bool sensor_clock_imu_wants_ext;
+static bool imu_needs_ext_clock(int imu_id) { return imu_id == 7; /* 7=IMU_ICM42688 需外部时钟 */ }
+static float clock_rate_seen;
+static int sys_sensor_clock_apply(bool auto_want, float *actual_rate) {
+ *actual_rate = auto_want ? 32768 : 0; clock_rate_seen = *actual_rate; return 0;
+}
 static struct { unsigned addr; } sensor_imu_dev;
 static unsigned sensor_imu_dev_reg, calls, delay, succeed;
 static void k_msleep(unsigned ms) {
@@ -57,6 +65,8 @@ int main(void) {
  assert(retry(7) == 7 && calls == 0 && delay == 0);
  succeed = 1;
  assert(retry(-1) == 7 && calls == 1 && delay == 250);
+ /* nini：探测成功后按型号决策 IMUCLK——7(ICM42688) 需外部时钟 → 能力位置位、时钟申请 32768Hz */
+ assert(sensor_clock_imu_wants_ext && clock_rate_seen == 32768);
  calls = delay = 0; succeed = 2;
  assert(retry(-1) == 7 && calls == 2 && delay == 1250);
  calls = delay = 0; succeed = 3;

@@ -97,6 +97,16 @@ static void fake_bus_clear_transactions(void)
 	bus.fail_transaction = 0;
 }
 
+/* nini：mmc_mag_read 带 18-bit 轨饱和拒收（任一轴 raw<=1 或 >=262143 判饱和）。假总线数据寄存器
+ * 默认全 0，在真 MMC5983MA 上即负轨、会被拒收；需要读成功的用例先把输出置于中点 131072（零场）：
+ * XOUT_0/YOUT_0/ZOUT_0 = 0x80 → 各轴 raw = 0x20000。 */
+static void fake_mmc5983_mid_scale(void)
+{
+	bus.registers[MMC5983MA_XOUT_0] = 0x80;
+	bus.registers[MMC5983MA_XOUT_0 + 2] = 0x80;
+	bus.registers[MMC5983MA_XOUT_0 + 4] = 0x80;
+}
+
 static bool fake_bus_record(
 	enum fake_op_type type,
 	uint8_t reg,
@@ -369,7 +379,9 @@ static const struct expected_write mmc5603_writes[] = {
 	EXPECT_WRITE(MMC5603NJ_CONTROL_2, MCTRL2_CMM_EN | MCTRL2_EN_PRD_SET | MSET_2000),
 };
 static const struct expected_write mmc5983_writes[] = {
-	EXPECT_WRITE(MMC5983MA_CONTROL_1, MBW_400Hz),
+	/* nini 调优：100Hz 档带宽取 MBW_200Hz（4ms，0.6mG）而非上游的 MBW_400Hz（2ms，0.8mG）——
+	 * 开 Auto_SR 时每样本 SET+RESET 两次测量共 8ms < 10ms 周期，裕量够且噪声再降 25%。 */
+	EXPECT_WRITE(MMC5983MA_CONTROL_1, MBW_200Hz),
 	EXPECT_WRITE(MMC5983MA_CONTROL_2, 0x80 | (MSET_2000 << 4) | 0x08 | MODR_100Hz),
 };
 static const struct expected_write qmc5883_writes[] = {
@@ -751,6 +763,8 @@ static int test_mmc_continuous_frames_drop_repeats(void)
 		for (int free_running = 0; free_running < 2; free_running++) {
 			const struct odr_case *odr = &odr_cases[cases[i].driver];
 			reset_driver(odr);
+			if (i == 1)
+				fake_mmc5983_mid_scale(); /* nini：只有 X 轴首字节在变，Y/Z 须避开负轨拒收 */
 			bus.free_running = free_running;
 			fake_spec = free_running ? SENSOR_INTERFACE_SPEC_EXT : SENSOR_INTERFACE_SPEC_I2C;
 			float actual;
@@ -1238,6 +1252,7 @@ static int test_mmc5983_calibration_restores_control(void)
 {
 	const struct odr_case *test = &odr_cases[8];
 	reset_driver(test);
+	fake_mmc5983_mid_scale(); /* nini：低速档温度补偿靠 SET/RESET 两次 mag_read，须非饱和样本 */
 	float actual;
 	CHECK(mmc_update_odr(0.1f, &actual) == 0);
 	bus.registers[MMC5983MA_TOUT] = 42;
@@ -1254,6 +1269,60 @@ static int test_mmc5983_calibration_restores_control(void)
 	fake_bus_clear_transactions();
 	CHECK(mmc_update_odr(0.1f, &actual) == 0);
 	CHECK(bus.transaction_count == 0);
+	return 0;
+}
+
+/* nini：mode 0 = oneshot（触发后置 MEAS_M_DONE），mode 1 = 连续 100Hz。frame 为 XOUT_0..XYZ_BIT_2 七字节。 */
+static bool mmc5983_read_frame(unsigned mode, const uint8_t frame[7], float out[3])
+{
+	memcpy(&bus.registers[MMC5983MA_XOUT_0], frame, 7);
+	if (mode == 0) {
+		mmc_mag_oneshot();
+		bus.now_ms += 3;
+		bus.registers[MMC5983MA_STATUS] = MMC5983MA_STATUS_MEAS_M_DONE;
+	}
+	return mmc_mag_read(out);
+}
+
+/* nini：18-bit 轨饱和拒收——任一轴 raw<=1（负轨）或 >=262142（正轨）不发布且不动输出向量；
+ * 邻界值（2 / 262141）照常发布；饱和解除后恢复发布。oneshot 与连续模式共用同一读路径。
+ * （进入/退出饱和沿才打 LOG_INF 的去抖不可经 host_log 观测，此处未断言。） */
+static int test_mmc5983_rail_saturation_is_not_published(void)
+{
+	/* 各轴中点 131072（零场）：首字节 0x80、次字节 0、位字节 0。 */
+	static const uint8_t mid[7] = {0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00};
+	/* 位字节的 2 位（高位在左）：负轨 raw 0 / 1 → 拒收，2 → 发布；正轨 raw 262143 / 262142 → 拒收，262141 → 发布。 */
+	static const uint8_t edge_bits[2][3] = {{0x00, 0x01, 0x02}, {0x03, 0x02, 0x01}};
+	/* 发布样本的期望值（偏移 131072、1/16384 G/LSB）：raw 2 → -7.99987793G；raw 262141 → 7.99981689G。 */
+	static const float edge_value[2] = {-7.99987793f, 7.99981689f};
+	for (unsigned mode = 0; mode < 2; mode++) {
+		reset_driver(&odr_cases[8]);
+		float actual;
+		CHECK(mmc_update_odr(mode ? 0.012f : INFINITY, &actual) == 0);
+		float out[3] = {11.0f, 22.0f, 33.0f};
+		CHECK(mmc5983_read_frame(mode, mid, out));
+		CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0);
+		for (unsigned axis = 0; axis < 3; axis++) {
+			for (unsigned side = 0; side < 2; side++) {
+				uint8_t frame[7];
+				memcpy(frame, mid, sizeof(frame));
+				frame[axis * 2] = frame[axis * 2 + 1] = side ? 0xFF : 0x00;
+				for (unsigned step = 0; step < 3; step++) {
+					frame[6] = (uint8_t)(edge_bits[side][step] << (6 - axis * 2));
+					out[0] = 11.0f; out[1] = 22.0f; out[2] = 33.0f;
+					CHECK(mmc5983_read_frame(mode, frame, out) == (step == 2));
+					if (step < 2) {
+						CHECK(out[0] == 11.0f && out[1] == 22.0f && out[2] == 33.0f);
+						continue;
+					}
+					CHECK(fabsf(out[axis] - edge_value[side]) < 0.000001f);
+					CHECK(out[(axis + 1) % 3] == 0 && out[(axis + 2) % 3] == 0);
+				}
+			}
+		}
+		CHECK(mmc5983_read_frame(mode, mid, out));
+		CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0);
+	}
 	return 0;
 }
 
@@ -1446,14 +1515,18 @@ static int test_modes_mmc_completion_wins(void)
 		uint8_t done;
 		int deadline_ms;
 		uint32_t length;
-		float zero_raw;
+		float preset_raw;
+		bool mid_scale;
 	} cases[] = {
-		{7, mmc5603_mag_oneshot, mmc5603_mag_read, MMC5603NJ_STATUS, 0x40, 4, 9, -32},
-		{8, mmc_mag_oneshot, mmc_mag_read, MMC5983MA_STATUS, 0x01, 2, 7, -8},
+		{7, mmc5603_mag_oneshot, mmc5603_mag_read, MMC5603NJ_STATUS, 0x40, 4, 9, -32, false},
+		/* nini：MMC5983 输出预置中点（fake_mmc5983_mid_scale）→ 期望 0G；全 0 是负轨，会被饱和拒收 */
+		{8, mmc_mag_oneshot, mmc_mag_read, MMC5983MA_STATUS, 0x01, 2, 7, 0, true},
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
 		for (int scenario = 0; scenario < 7; scenario++) {
 			reset_driver(&odr_cases[cases[i].driver]);
+			if (cases[i].mid_scale)
+				fake_mmc5983_mid_scale();
 			float actual;
 			CHECK(odr_cases[cases[i].driver].update_odr(INFINITY, &actual) == 0);
 			bus.precise_clock = true;
@@ -1485,7 +1558,7 @@ static int test_modes_mmc_completion_wins(void)
 			bool success = scenario == 0 || scenario == 2 || scenario == 5;
 			CHECK(cases[i].read(m) == success);
 			if (success) {
-				CHECK(m[0] == cases[i].zero_raw && m[1] == cases[i].zero_raw && m[2] == cases[i].zero_raw);
+				CHECK(m[0] == cases[i].preset_raw && m[1] == cases[i].preset_raw && m[2] == cases[i].preset_raw);
 				CHECK(count_ops(FAKE_BURST_READ) == 1);
 				CHECK(bus.ops[bus.op_count - 1].length == cases[i].length);
 				if (scenario != 2)
@@ -1808,6 +1881,7 @@ int main(void)
 		{"QMC unaligned decode", test_qmc_raw_decode_allows_unaligned_input},
 		{"MMC5603 calibration control restore", test_mmc5603_calibration_restores_control},
 		{"MMC5983 calibration control restore", test_mmc5983_calibration_restores_control},
+		{"MMC5983 rail saturation", test_mmc5983_rail_saturation_is_not_published},
 	};
 
 	int failed = 0;

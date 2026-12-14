@@ -128,6 +128,10 @@ static void sensor_calibration_maintenance_end(void) {}
 #endif
 #endif
 static bool test_active, calibration_active, ota_suppressed;
+/* nini：USB 通讯防睡 veto——生产 usb_comms_active() 判 SYS_STATUS_SERIAL_ACTIVE（DTR 电平），
+ * 这里以可控布尔量代替（USB veto 用例需要；默认 false=未挂串口）。 */
+static bool usb_active;
+static bool usb_comms_active(void) { return usb_active; }
 #if CONFIG_SENSOR_TCAL_HEATED
 static bool heated_pending;
 static bool sensor_tcal_heated_busy(void) { return heated_pending; }
@@ -470,7 +474,7 @@ static void fixture(void)
 	link_ready = true;
 	wom_planned = wom_announced = wom_ready_timeout_initialized = wom_manual = false;
 	wom_deadline = wom_commit_at = wom_ready_timeout = wom_last_eligible = 0;
-	test_active = calibration_active = ota_suppressed = false;
+	test_active = calibration_active = ota_suppressed = usb_active = false;
 	shutdown_requested = connection_error = false;
 	ping_failures = 0;
 	connection_error_start_time = pair_start_time = 0;
@@ -1130,7 +1134,7 @@ static void stale_generation_and_veto(void)
 	assert(physical_offs == 1);
 
 	/* A new activity can veto after the sensor's last publication. */
-	for (int veto = 0; veto < (CONFIG_CONNECTION_RAW_COLLECTION ? 7 : 5); veto++) {
+	for (int veto = 0; veto < (CONFIG_CONNECTION_RAW_COLLECTION ? 8 : 6); veto++) {
 		fixture(); memset(&ota, 0, sizeof(ota));
 		assert(sys_plan_WOM(false, now_ms + 5000, false) == 0);
 		for (int i = 0; i < 50; i++) {
@@ -1146,6 +1150,7 @@ static void stale_generation_and_veto(void)
 		if (veto == 5) assert(connection_set_data_collection(true) == 0);
 		if (veto == 6) assert(connection_set_data_collection_batch(true, 25) == 0);
 #endif
+		usb_active = veto == 7; /* nini：USB 通讯中（串口会话活跃）= veto，取消已宣布计划且不死锁 */
 		power_iteration();
 		assert(physical_offs == 0 && notice_phase == POWER_WOM_CANCELLED);
 	}
