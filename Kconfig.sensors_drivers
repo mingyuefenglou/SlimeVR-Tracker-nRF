@@ -49,7 +49,8 @@ config SENSOR_DRV_LSM6DSV
 
 config SENSOR_DRV_ICM40608
 	bool "ICM40608"
-	default y if !SENSOR_IMU_DRIVERS_MINIMAL
+	# nini：按需开启（板 defconfig 显式 =y），不随「全驱动」默认启用——全驱动 nRF52833
+	# 板（如 nini_slimevr_mag_uf2）flash 已 99%，放不下本驱动；其余 IMU 驱动仍随全驱动默认。
 	default n
 	help
 	  ICM-40608 (DS-000251): ICM-426xx register family but 16-byte FIFO only,
