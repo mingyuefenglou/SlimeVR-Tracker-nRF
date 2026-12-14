@@ -308,8 +308,9 @@ static bool configure_system_off(bool allow_imu_failure)
 static void sensor_calibration_online_mag_prepare_power_down(void) { mag_prepares++; }
 static void clock_pre_shutdown(void) {}
 static void sensor_calibration_prepare_power_down(void) {}
-static void set_sensor_clock(bool enabled, int rate, float *actual)
-{ (void)enabled; (void)rate; *actual = 0; }
+/* nini：生产 configure_system_off 经 IMUCLK 门控决策口关时钟（disable 方向恒放行）——桩。 */
+static int sys_sensor_clock_apply(bool auto_want, float *actual_rate)
+{ (void)auto_want; *actual_rate = 0; return 0; }
 static void configure_sense_pins(void) { shutdown_prepares++; }
 static int sys_flush_warm(void) { warm_flushes++; return 0; }
 static void sensor_calibration_online_mag_cold_start(void) { mag_cold_starts++; }

@@ -274,7 +274,9 @@ static bool configure_system_off(bool allow_imu_failure)
 	led_shutdown();
 	led_quiesce(); /* Final physical ownership, never an animation wait. */
 	float actual_clock_rate;
-	set_sensor_clock(false, 0, &actual_clock_rate);
+	/* nini：走 IMUCLK 门控决策口关闭（disable 方向恒放行）——同时清掉「已开启」缓存，
+	 * 避免绕过缓存直接关后、sensor_init 的 ensure-on 被幂等短路。 */
+	sys_sensor_clock_apply(false, &actual_clock_rate);
 	// Configure interrupts
 	configure_sense_pins();
 	return true;
