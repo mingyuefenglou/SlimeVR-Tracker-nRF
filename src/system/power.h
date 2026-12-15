@@ -72,15 +72,12 @@ bool heater_power_ready(void);
 
 #ifdef CONFIG_NINI_DIAG
 /* nini 诊断（dev 专用，CONFIG_NINI_DIAG）：只读导出 USB 串口会话状态与 WOM 计划状态，
- * 供传感器线程在 restdump 会话期间打印；wombypass 临时让 WOM 忽略 USB 串口 veto。
+ * 供传感器线程在 restdump 会话期间打印。
  * 命名故意避开 wom_ 前缀——tests/host/ota_power/run.py 用正则把 power.c 的
  * `static bool|int64_t wom_*;` 抽进替身。 */
 bool sys_diag_usb_serial_active(void);
 bool sys_diag_wom_planned(void);
 bool sys_diag_wom_announced(void);
-/* 开关 WOM 的 USB 串口 veto（dev 诊断，RAM-only，重启即失）。返回之前的值。 */
-bool sys_diag_wom_usb_bypass_set(bool enable);
-bool sys_diag_wom_usb_bypass_get(void);
 #endif /* CONFIG_NINI_DIAG */
 
 #endif

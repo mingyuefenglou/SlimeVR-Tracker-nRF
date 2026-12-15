@@ -448,32 +448,13 @@ bool sys_WOM_manual_pending(void)
 	return pending;
 }
 
-/* nini：USB 通讯中（CDC 串口会话活跃 = DTR 电平）不自动睡眠——调参/看日志场景不被踢。
- * SYS_STATUS_SERIAL_ACTIVE 由 usb.c 按 DTR 置位，串口程序开着即恒真，与有无数据往来无关。 */
-static bool usb_comms_active(void)
-{
-	return get_status(SYS_STATUS_SERIAL_ACTIVE) != 0;
-}
-
 #ifdef CONFIG_NINI_DIAG
-/* nini wombypass（dev 诊断）：临时让 WOM 忽略 USB 串口 veto，用来走通串口挂着的
- * 完整入睡链（5 秒预告 → 真正入睡）。默认关；console `wombypass on|off` 切换，重启即失。 */
-static bool nini_wom_usb_bypass;
-
-/* nini 诊断（restdump，dev 专用）：只读导出，供传感器线程在会话期间打印。 */
+/* nini 诊断（restdump，dev 专用）：只读导出，供传感器线程在会话期间打印。
+ * 注意：nini 曾有的「USB 串口通讯防睡」veto（读 SYS_STATUS_SERIAL_ACTIVE）已于 2026-12-15
+ * 按用户拍板取消——机制靠 DTR 电平，主机挂起/重枚举即失效，不可靠；wombypass 一并删除。 */
 bool sys_diag_usb_serial_active(void)
 {
-	return usb_comms_active();
-}
-bool sys_diag_wom_usb_bypass_set(bool enable)
-{
-	bool previous = nini_wom_usb_bypass;
-	nini_wom_usb_bypass = enable;
-	return previous;
-}
-bool sys_diag_wom_usb_bypass_get(void)
-{
-	return nini_wom_usb_bypass;
+	return get_status(SYS_STATUS_SERIAL_ACTIVE) != 0;
 }
 bool sys_diag_wom_planned(void)
 {
@@ -488,11 +469,6 @@ bool sys_diag_wom_announced(void)
 static bool sys_wom_vetoed(void)
 {
 	bool veto = esb_ota_is_active() || connection_get_ota_suppressed() ||
-#ifdef CONFIG_NINI_DIAG
-		(usb_comms_active() && !nini_wom_usb_bypass) || /* nini：USB 通讯中不自动睡眠；wombypass 仅供 dev 诊断 */
-#else
-		usb_comms_active() || /* nini：USB 通讯中（调参/日志会话）不自动睡眠 */
-#endif
 		connection_get_data_collection() || connection_get_data_collection_batch() ||
 		test_mode_get() || get_status(SYS_STATUS_CALIBRATION_RUNNING) || main_imu_is_suspended();
 #if CONFIG_SENSOR_USE_TCAL

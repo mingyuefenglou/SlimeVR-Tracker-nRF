@@ -20,7 +20,6 @@
 #endif
 #ifdef CONFIG_NINI_DIAG /* nini dev 诊断，默认 n */
 #include "sensor/restdump.h"
-#include "system/power.h"
 #endif
 #include "connection/esb.h"
 #include "connection/connection.h"
@@ -1829,23 +1828,7 @@ static void console_cmd_resttrace(size_t argc, char **argv)
 	}
 }
 
-/* nini wombypass（dev 诊断）：临时让 WOM 忽略 USB 串口 veto；wombypass on|off，无参显示状态 */
-static void console_cmd_wombypass(size_t argc, char **argv)
-{
-	char *arg = argc > 1 ? argv[1] : NULL;
-
-	if (arg && strcmp(arg, "on") == 0) {
-		sys_diag_wom_usb_bypass_set(true);
-	} else if (arg && strcmp(arg, "off") == 0) {
-		sys_diag_wom_usb_bypass_set(false);
-	} else {
-		printk("wombypass: %s (usage: wombypass on|off)\n", sys_diag_wom_usb_bypass_get() ? "on" : "off");
-		return;
-	}
-	printk("wombypass: %s（%s）\n", sys_diag_wom_usb_bypass_get() ? "on" : "off",
-	       sys_diag_wom_usb_bypass_get() ? "WOM 忽略 USB 串口 veto——串口开着也会入睡"
-					     : "WOM 恢复 USB 串口 veto");
-}
+/* nini wombypass 已随「USB 串口防睡」一起删除（2026-12-15 用户拍板：veto 机制不可靠，不需要）。 */
 #endif /* CONFIG_NINI_DIAG */
 
 static void console_calibrate_acc(void)
@@ -2696,7 +2679,6 @@ static const struct console_cmd console_cmds[] = {
 	/* nini dev 诊断，默认不编译。QUERY 类：不打 LED 确认反馈，免得干扰正在观察的灯效/睡眠。 */
 	{"restdump", console_cmd_restdump, CONSOLE_QUERY, 1, 2, "Usage: restdump [1-120|off]\n"},
 	{"resttrace", console_cmd_resttrace, CONSOLE_QUERY, 1, 2, "Usage: resttrace [on|off]\n"},
-	{"wombypass", console_cmd_wombypass, CONSOLE_QUERY, 1, 2, "Usage: wombypass [on|off]\n"},
 #endif
 	{"calibrate", console_cmd_calibrate, CONSOLE_MUTATION, 1, 2, "Usage: calibrate [acc]\n"},
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
