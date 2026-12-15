@@ -939,6 +939,93 @@ static void test_missing_color_direction(void)
 }
 #endif
 
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2 夹具（tri-discrete PWM，NINI_LED_DAILY=1）：运行期亮度缩放、
+ * 静止降亮乘法、映射路由、排列校验。默认无 setter 调用时与上游逐位一致
+ * （上面整套通用断言已在同一二进制里先跑过）。 */
+static void test_nini_runtime_factors(void)
+{
+	struct led_hardware_info info;
+	led_hw_init();
+	led_hw_info(&info);
+	assert(info.capability == LED_CAP_TRI_DISCRETE);
+	assert(CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT == 10000);
+	assert(info.global_limit_pptt == 10000);
+
+	/* 亮度运行期缩放：ledbright 25% 与旧版默认一致，0=全灭，上限钳制 10000 */
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000 && !output[1] && !output[2]);
+	led_hw_nini_set_global_limit(2500);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 250000 && !output[1] && !output[2]);
+	led_hw_info(&info);
+	assert(info.global_limit_pptt == 2500);
+	led_hw_nini_set_global_limit(10001);
+	led_hw_info(&info);
+	assert(info.global_limit_pptt == 10000);
+	led_hw_nini_set_global_limit(0);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(!lit_channels()); /* ledbright 0 = 全灭 */
+	led_hw_nini_set_global_limit(10000);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000);
+
+	/* 静止降亮：乘 3333（原来的三分之一）；10000 恢复；上限钳制 */
+	led_hw_nini_set_dim(3333);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	uint32_t expected = (uint32_t)((1000000ULL * ((1ULL << 32) * 3333 / 10000)) >> 32);
+	assert(expected == 333299); /* 1e6 * 3333/10000 = 333300 但 Q32 向下取整后为 333299 */
+	assert(output[0] == expected);
+	led_hw_nini_set_dim(10000);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000);
+	led_hw_nini_set_dim(20000);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000);
+
+	/* 映射路由：默认 LED1=R → 通道 0；非法排列拒绝且不改当前映射 */
+	uint8_t map[3];
+	led_hw_nini_get_map(map);
+	assert(map[0] == 1 && map[1] == 2 && map[2] == 3);
+	static const uint8_t bad_dup[3] = {1, 1, 2};
+	static const uint8_t bad_zero[3] = {0, 2, 3};
+	static const uint8_t bad_high[3] = {1, 2, 4};
+	assert(!led_hw_nini_set_map(bad_dup));
+	assert(!led_hw_nini_set_map(bad_zero));
+	assert(!led_hw_nini_set_map(bad_high));
+	led_hw_nini_get_map(map);
+	assert(map[0] == 1 && map[1] == 2 && map[2] == 3);
+
+	/* 交换红蓝：红→通道 2、绿→通道 1、蓝→通道 0；POWER 琥珀回退红（跟随映射） */
+	static const uint8_t swap_rb[3] = {3, 2, 1};
+	assert(led_hw_nini_set_map(swap_rb));
+	led_hw_nini_get_map(map);
+	assert(map[0] == 3 && map[1] == 2 && map[2] == 1);
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(!output[0] && !output[1] && output[2] == 1000000);
+	assert(led_hw_write(LED_ROLE_POSITIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(!output[0] && output[1] == 1000000 && !output[2]);
+	assert(led_hw_write(LED_ROLE_LINK, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000 && !output[1] && !output[2]);
+	assert(led_hw_write(LED_ROLE_POWER, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(!output[0] && !output[1] && output[2] == 1000000);
+	assert(led_hw_color_supported(LED_PHYSICAL_RED));
+	assert(led_hw_color_supported(LED_PHYSICAL_GREEN));
+	assert(led_hw_color_supported(LED_PHYSICAL_BLUE));
+
+	/* 恢复恒等映射：红回通道 0；led_hw_init 重新以 DT 默认初始化 */
+	static const uint8_t identity[3] = {1, 2, 3};
+	assert(led_hw_nini_set_map(identity));
+	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000 && !output[1] && !output[2]);
+	led_hw_off();
+	led_hw_init();
+	led_hw_nini_get_map(map);
+	assert(map[0] == 1 && map[1] == 2 && map[2] == 3);
+	led_hw_off();
+}
+#endif
+
 int main(int argc, char **argv)
 {
 #if HOST_MISSING_COLOR
@@ -973,6 +1060,10 @@ int main(int argc, char **argv)
 	test_pixel_press_exit();
 	led_hw_off();
 	test_initialization_failure();
+#if CONFIG_NINI_LED_DAILY
+	test_nini_runtime_factors();
+	puts("LED nini runtime brightness/dim/map fixtures passed");
+#endif
 	printf("LED hardware kind=%d gpio=%d global=%d mapping/caps/cache/cutoff/dark-tail scenarios passed\n",
 		HOST_KIND, !!HOST_GPIO_TRANSPORT, CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT);
 	return 0;

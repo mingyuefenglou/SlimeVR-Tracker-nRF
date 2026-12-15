@@ -933,3 +933,14 @@ config NINI_DIAG
         Off by default: release firmware must not contain these commands.
         Enable only through an extra conf fragment at build time
         (-Dapp_EXTRA_CONF_FILE=<app>/nini_diag.conf), never via prj.conf.
+
+# nini：5883 板 LED 日常族重构总开关（Phase 2）。默认 n——其它板行为逐位不变；
+# 仅 boards/nini_slimevr/nini_slimevr_uf2 的 defconfig 置 y。
+config NINI_LED_DAILY
+    bool "nini LED daily program (Phase 2: runtime LED prefs, two-track, zones)"
+    default n
+    help
+        Enables the NiNi_Slime_5883 LED daily program on top of the upstream
+        LED engine: runtime ledbright/ledmap prefs, rest dimming, nini styles
+        and the SW0 ladder. Off by default: upstream boards keep identical
+        behavior.

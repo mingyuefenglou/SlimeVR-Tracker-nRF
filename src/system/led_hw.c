@@ -106,6 +106,19 @@ static struct led_hardware_info hardware = {
 	.visible_min_pptt = DT_PROP_OR(USER_NODE, led_visible_min_pptt, 0),
 	.gpio = HW_GPIO,
 };
+
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2 运行期因子（用户 2026-12-15 拍板）：
+ * - 亮度：hardware.global_limit_pptt 由编译期常量变可变（ledbright，0-10000）。
+ * - 静止降亮：nini_dim_pptt 乘数（静止 >3 分钟 → 3333 = 原来的三分之一；OTA 豁免由 worker 判）。
+ * - 调色：nini_phys_color[通道] = 语义色（DT 域 1=红 2=绿 3=蓝，R/G/B 排列），
+ *   color_channel() 经它反查通道——写 PWM 前生效，权重仍绑物理通道（电气属性）。 */
+#define NINI_GLOBAL_LIMIT (hardware.global_limit_pptt)
+static uint16_t nini_dim_pptt = 10000;
+static uint8_t nini_phys_color[3] = {1, 2, 3};
+#else
+#define NINI_GLOBAL_LIMIT CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT
+#endif
 /* Worker state is never exposed concurrently; only these two mutable fields
  * are published under a short lock after a bounded hardware operation. */
 static struct k_spinlock hardware_info_lock;
@@ -236,6 +249,17 @@ static bool power_on(void)
 
 static int color_channel(unsigned color)
 {
+#if CONFIG_NINI_LED_DAILY
+	/* nini Phase 2 调色（ledmap）：三通道 PWM 板改走运行期映射表；其它板型仍走 DT。 */
+	if (HW_PWM && HW_CHANNELS == 3) {
+		for (size_t index = 0; index < 3; index++) {
+			if (nini_phys_color[index] == color) {
+				return index;
+			}
+		}
+		return -1;
+	}
+#endif
 	for (size_t index = 0; index < HW_CHANNELS; index++) {
 		if (channel_colors[index] == color) {
 			return index;
@@ -243,6 +267,43 @@ static int color_channel(unsigned color)
 	}
 	return -1;
 }
+
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2：写 PWM 前生效的运行期因子 setter/getter（经 led.c 公开 API 调用）。 */
+void led_hw_nini_set_global_limit(uint16_t pptt)
+{
+	if (pptt > 10000) {
+		pptt = 10000;
+	}
+	hardware.global_limit_pptt = pptt;
+}
+
+void led_hw_nini_set_dim(uint16_t pptt)
+{
+	nini_dim_pptt = pptt > 10000 ? 10000 : pptt;
+}
+
+bool led_hw_nini_set_map(const uint8_t colors[3])
+{
+	bool seen[4] = {false};
+	if (!(HW_PWM && HW_CHANNELS == 3)) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (colors[i] < 1 || colors[i] > 3 || seen[colors[i]]) {
+			return false;
+		}
+		seen[colors[i]] = true;
+	}
+	memcpy(nini_phys_color, colors, 3);
+	return true;
+}
+
+void led_hw_nini_get_map(uint8_t colors[3])
+{
+	memcpy(colors, nini_phys_color, 3);
+}
+#endif /* CONFIG_NINI_LED_DAILY */
 
 static void color_direction(enum led_role role, int override, uint16_t direction[3])
 {
@@ -350,8 +411,8 @@ static void pixel_frame(
 	uint32_t unit = weighted[weakest] == strongest
 		? led_strip_byte(brightness_q32, direction_q24[weakest])
 		: brightness_q32 * direction_q24[weakest] * 255U >> 56;
-	uint32_t maximum = (uint64_t)CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT * HW_BOARD_LIMIT * 255U / 100000000U;
-	uint32_t maximum_total = (uint64_t)CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT * HW_BOARD_LIMIT
+	uint32_t maximum = (uint64_t)NINI_GLOBAL_LIMIT * HW_BOARD_LIMIT * 255U / 100000000U;
+	uint32_t maximum_total = (uint64_t)NINI_GLOBAL_LIMIT * HW_BOARD_LIMIT
 		* HW_TOTAL_LIMIT * 255U / 1000000000000ULL;
 	for (;;) {
 		uint32_t total = 0;
@@ -415,6 +476,12 @@ void led_hw_init(void)
 		if (channel_colors[index] > 5 || channel_weights[index] > 10000 || !channel_weights[index]) {
 			remember_error(-EINVAL);
 		}
+#if CONFIG_NINI_LED_DAILY
+		/* 映射表自 DT 初始化（之后由 ledmap 运行期改写） */
+		if (index < 3) {
+			nini_phys_color[index] = (uint8_t)channel_colors[index];
+		}
+#endif
 #if HW_GPIO
 		remember_error(
 			gpio_is_ready_dt(&channels[index]) ? gpio_pin_configure_dt(&channels[index], GPIO_OUTPUT_INACTIVE) : -ENODEV
@@ -523,7 +590,7 @@ bool led_hw_write(
 #else
 	(void)fade;
 #endif
-	if (!CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT || !level_pptt || !value_pptt) {
+	if (!NINI_GLOBAL_LIMIT || !level_pptt || !value_pptt) {
 		if (hardware.powered || !frame_valid) {
 			led_hw_off();
 		}
@@ -563,15 +630,21 @@ bool led_hw_write(
 			: (uint64_t)weighted[index] * LED_DIRECTION_ONE / 100000000U;
 	}
 	uint64_t brightness_q32 = led_brightness_q32(
-		CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT, HW_BOARD_LIMIT, level_pptt, value_pptt
+		NINI_GLOBAL_LIMIT, HW_BOARD_LIMIT, level_pptt, value_pptt
 	);
+#if CONFIG_NINI_LED_DAILY
+	/* 静止降亮乘数（1/3 时 3333）：对所有行为生效，OTA 豁免在 worker 侧判定 */
+	if (nini_dim_pptt < 10000) {
+		brightness_q32 = brightness_q32 * nini_dim_pptt / 10000;
+	}
+#endif
 #endif /* Binary GPIO needs neither duty scaling nor brightness computation. */
 	uint32_t frame[3] = {0};
 #if HW_PIXEL
 	struct led_strip_fade next_fade;
 	if (fade) {
-		uint32_t maximum = (uint64_t)CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT * HW_BOARD_LIMIT * 255U / 100000000U;
-		uint32_t maximum_total = (uint64_t)CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT * HW_BOARD_LIMIT
+		uint32_t maximum = (uint64_t)NINI_GLOBAL_LIMIT * HW_BOARD_LIMIT * 255U / 100000000U;
+		uint32_t maximum_total = (uint64_t)NINI_GLOBAL_LIMIT * HW_BOARD_LIMIT
 			* HW_TOTAL_LIMIT * 255U / 1000000000000ULL;
 		uint32_t target[3];
 		led_strip_fade_targets(brightness_q32, direction_q24, maximum, maximum_total, target);

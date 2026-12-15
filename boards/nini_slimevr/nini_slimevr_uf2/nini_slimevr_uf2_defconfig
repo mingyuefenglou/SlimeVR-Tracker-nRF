@@ -35,6 +35,9 @@ CONFIG_SENSOR_DRV_QMC5883L=y
 CONFIG_SENSOR_DRV_QMC5883P=y
 CONFIG_SENSOR_DRV_MMC5983MA=y
 
+# nini Phase 2：LED 日常族（运行期 ledbright/ledmap、静止降亮、双轨行为）——仅本板开启
+CONFIG_NINI_LED_DAILY=y
+
 #generate for adafruit uf2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y
 CONFIG_BUILD_OUTPUT_UF2_FAMILY_ID="0x621e937a"

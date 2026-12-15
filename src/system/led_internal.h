@@ -175,6 +175,14 @@ bool led_hw_write(
 void led_hw_info(struct led_hardware_info *info);
 bool led_hw_color_supported(enum led_physical_color color);
 
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2 运行期因子（led_hw.c）：仅 NINI_LED_DAILY 板（三通道 PWM）有意义。 */
+void led_hw_nini_set_global_limit(uint16_t pptt);
+void led_hw_nini_set_dim(uint16_t pptt);
+bool led_hw_nini_set_map(const uint8_t colors[3]); /* DT 域：1/2/3 的排列 */
+void led_hw_nini_get_map(uint8_t colors[3]);
+#endif
+
 #ifdef CONFIG_LED_DEBUG
 /* Core owns preview state under the same lock as production admission. Debug
  * parser only validates names/tokens and formats these readonly snapshots. */

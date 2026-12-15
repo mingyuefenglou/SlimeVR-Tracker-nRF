@@ -31,6 +31,10 @@ const char *sensor_get_sensor_fusion_name(void);
 bool sensor_is_initialized(void);
 /* True only after a valid current fusion frame, not merely driver discovery. */
 bool sensor_output_ready(void);
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2 静止降亮：静息已持续毫秒数；非静息返回 0。只读，任意线程可调。 */
+int64_t sensor_rest_duration_ms(void);
+#endif
 /* Driver acquisition owner: report an explicitly lost/unknown gyro interval
  * (overrun or destructive FIFO flush), not empty/other-channel/invalid markers.
  * Active raw calibration consumers must reject the interrupted stream. */

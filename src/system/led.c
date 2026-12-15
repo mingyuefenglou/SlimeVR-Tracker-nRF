@@ -1,10 +1,15 @@
 #include "globals.h"
 #include <zephyr/kernel.h>
 #include <limits.h>
+#include <string.h>
 #include "led_policy.h"
 #include "led_sync.h"
 #if CONFIG_LED_NETWORK_SYNC
 #include "connection/esb.h"
+#endif
+#if CONFIG_NINI_LED_DAILY
+#include "sensor/sensor.h"
+#include "system/esb_ota.h"
 #endif
 
 LOG_MODULE_REGISTER(led, LOG_LEVEL_INF);
@@ -331,6 +336,61 @@ void led_shutdown(void)
 		(void)k_sem_take(&led_quiesced, K_MSEC(50));
 	}
 }
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2：运行期亮度（ledbright 0-100%）与灯色映射（ledmap）。
+ * 持久化在 retained（CRC 外），开机由 led_thread 校验后恢复。 */
+void led_nini_set_brightness(uint8_t pct)
+{
+	if (pct > 100) {
+		pct = 100;
+	}
+	led_hw_nini_set_global_limit((uint16_t)pct * 100U);
+	retained->led_bright = pct;
+	retained_update();
+	led_status_changed();
+}
+
+uint8_t led_nini_get_brightness(void)
+{
+	return retained->led_bright;
+}
+
+bool led_nini_set_map(const uint8_t bind[3])
+{
+	if (!bind) {
+		return false;
+	}
+	/* retained 域：物理位 LED1..3 → 色 0=R 1=G 2=B，须为 R/G/B 排列。 */
+	bool seen[3] = {false};
+	uint8_t colors[3];
+	for (int i = 0; i < 3; i++) {
+		if (bind[i] > 2 || seen[bind[i]]) {
+			return false;
+		}
+		seen[bind[i]] = true;
+		colors[i] = (uint8_t)(bind[i] + 1); /* DT/硬件域：1=红 2=绿 3=蓝 */
+	}
+	if (!led_hw_nini_set_map(colors)) {
+		return false;
+	}
+	memcpy(retained->led_bind, bind, 3);
+	retained_update();
+	led_status_changed();
+	return true;
+}
+
+void led_nini_get_map(uint8_t bind[3])
+{
+	if (!bind) {
+		return;
+	}
+	uint8_t colors[3];
+	led_hw_nini_get_map(colors);
+	for (int i = 0; i < 3; i++) {
+		bind[i] = (colors[i] >= 1 && colors[i] <= 3) ? (uint8_t)(colors[i] - 1) : 0;
+	}
+}
+#endif
 #ifdef CONFIG_LED_DEBUG
 void led_policy_snapshot(struct led_policy_view *view)
 {
@@ -487,6 +547,12 @@ static uint32_t led_worker_step(void)
 		return UINT32_MAX;
 #endif
 	}
+#if CONFIG_NINI_LED_DAILY
+	/* 静止降亮（Phase 2）：静息超过 3 分钟乘 1/3；OTA 豁免；动即恢复。 */
+	led_hw_nini_set_dim(
+		(sensor_rest_duration_ms() > 180000 && !esb_ota_is_active()) ? 3333 : 10000
+	);
+#endif
 	const struct led_behavior *behavior = led_behavior_get(chosen.semantic);
 	int color_override = -1;
 #ifdef CONFIG_LED_DEBUG
@@ -579,11 +645,39 @@ static uint32_t led_worker_step(void)
 			wait_ms = 20;
 		}
 	}
+#if CONFIG_NINI_LED_DAILY
+	/* 静止降亮的进入/退出须在 500ms 内反映（静帧/长段也定期重估）。 */
+	if (wait_ms > 500) {
+		wait_ms = 500;
+	}
+#endif
 	return wait_ms;
 }
 static void led_thread(void)
 {
 	led_hw_init();
+#if CONFIG_NINI_LED_DAILY
+	/* 开机恢复（Phase 2）：retained 是 post-CRC 持久区，跨固件残留；校验从严：
+	 * led_bright ≤ 100（0xFF 等未初始化值不落分支）、led_bind 必须是 R/G/B 排列。 */
+	if (retained->led_bright <= 100) {
+		led_hw_nini_set_global_limit((uint16_t)retained->led_bright * 100U);
+	}
+	uint8_t colors[3];
+	bool seen[3] = {false};
+	bool permutation = true;
+	for (int i = 0; i < 3; i++) {
+		uint8_t c = retained->led_bind[i];
+		if (c > 2 || seen[c]) {
+			permutation = false;
+			break;
+		}
+		seen[c] = true;
+		colors[i] = (uint8_t)(c + 1);
+	}
+	if (permutation) {
+		(void)led_hw_nini_set_map(colors);
+	}
+#endif
 	for (;;) {
 		uint32_t start = local_ms();
 		uint32_t wait_ms = led_worker_step();

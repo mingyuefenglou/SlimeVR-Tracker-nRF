@@ -171,14 +171,15 @@
 	zephyr,user {
 		/* 上游 LED 引擎描述符（led_hw.c）：三颗独立离散 PWM 灯，通道顺序 红/绿/蓝。
 		 * colors 取值 1=红 2=绿 3=蓝；weights 为各通道占空权重（暂均分，Phase 2 灯语调优再按
-		 * 电气差异压红）。brightness-limit 2500 = 单通道峰顶 25%（沿我方原默认峰值，防红刺眼）。 */
+		 * 电气差异压红）。brightness-limit 2500→10000（nini Phase 2）：旧版默认亮度 25% 由运行期
+		 * ledbright（默认 25）单一上限表达；板限 2500 会与默认双重叠加偏暗 4 倍。 */
 		led-capability = "tri-discrete";
 		pwms = <&pwm1 0 PWM_MSEC(1) PWM_POLARITY_NORMAL>,
 			<&pwm1 2 PWM_MSEC(1) PWM_POLARITY_NORMAL>,
 			<&pwm1 1 PWM_MSEC(1) PWM_POLARITY_NORMAL>;
 		led-channel-colors = <1 2 3>;
 		led-channel-weights = <10000 10000 10000>;
-		led-brightness-limit-pptt = <2500>;
+		led-brightness-limit-pptt = <10000>;
 
 		int0-gpios = <&gpio0 3 0>;
 		chg-gpios = <&gpio0 11 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;

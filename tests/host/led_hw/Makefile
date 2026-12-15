@@ -9,7 +9,8 @@ BINS = test_noled test_gpio test_gpio_ungated test_gpio_dim test_gpio_muted test
        test_dual_pwm test_dual_unknown test_dual_gpio test_rg_mix test_tri_pwm test_tri_gpio \
        test_rgb_pwm test_rgb_rbg_inverted test_rgb_limited test_pixel test_pixel_factory_dim \
        test_pixel_p10_default test_pixel_muted test_pixel_ungated test_dual_primary \
-       test_rg_missing_red test_rg_missing_green test_rgb_missing_red test_rgb_missing_green test_rgb_missing_blue
+       test_rg_missing_red test_rg_missing_green test_rgb_missing_red test_rgb_missing_green test_rgb_missing_blue \
+       test_tri_nini
 FADE_BINS = test_pixel_fade_limited test_pixel_fade_weighted test_pixel_fade_rbg \
             test_pixel_fade_low_total test_pixel_fade_zero_cap test_pixel_fade_dim_cap
 .PHONY: check clean
@@ -35,6 +36,7 @@ $(eval $(call fixture,rg_mix,-DHOST_KIND=4 -DHOST_KIND_TOKEN=rg_mix))
 $(eval $(call fixture,rg_missing_red,-DHOST_KIND=4 -DHOST_KIND_TOKEN=rg_mix -DHOST_MISSING_COLOR=1))
 $(eval $(call fixture,rg_missing_green,-DHOST_KIND=4 -DHOST_KIND_TOKEN=rg_mix -DHOST_MISSING_COLOR=2))
 $(eval $(call fixture,tri_pwm,-DHOST_KIND=5 -DHOST_KIND_TOKEN=tri_discrete))
+$(eval $(call fixture,tri_nini,-DHOST_KIND=5 -DHOST_KIND_TOKEN=tri_discrete -DCONFIG_NINI_LED_DAILY=1))
 $(eval $(call fixture,tri_gpio,-DHOST_KIND=5 -DHOST_KIND_TOKEN=tri_discrete -DHOST_GPIO_TRANSPORT=1))
 $(eval $(call fixture,rgb_pwm,-DHOST_KIND=6 -DHOST_KIND_TOKEN=rgb_pwm))
 $(eval $(call fixture,rgb_missing_red,-DHOST_KIND=6 -DHOST_KIND_TOKEN=rgb_pwm -DHOST_MISSING_COLOR=1))

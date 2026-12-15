@@ -1473,6 +1473,10 @@ static void print_help(void)
 #if CONFIG_LED_DEBUG
 	printk("  led                        Local LED appearance diagnostics (see 'led help')\n");
 #endif
+#if CONFIG_NINI_LED_DAILY
+	printk("  ledbright [0-100]          LED global brightness percent (saved)\n");
+	printk("  ledmap [LEDx R|G|B ...]    LED color binding, or 'ledmap reset' (saved)\n");
+#endif
 	printk("\n");
 	printk("Debug Commands:\n");
 	printk("  reset zro                  Reset ZRO calibration\n");
@@ -1830,6 +1834,111 @@ static void console_cmd_resttrace(size_t argc, char **argv)
 
 /* nini wombypass 已随「USB 串口防睡」一起删除（2026-12-15 用户拍板：veto 机制不可靠，不需要）。 */
 #endif /* CONFIG_NINI_DIAG */
+
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2：LED 全局亮度（0-100，0=全灭，一改全改；重启保持）。无参显示当前。 */
+static void console_cmd_ledbright(size_t argc, char **argv)
+{
+	char *arg = argc > 1 ? argv[1] : NULL;
+	if (arg == NULL) {
+		printk("ledbright: %u%%（范围 0-100，全局生效，重启保持）\n", led_nini_get_brightness());
+		return;
+	}
+	char *endptr;
+	long value = strtol(arg, &endptr, 10);
+	if (endptr == arg || *endptr != '\0' || value < 0 || value > 100) {
+		printk("Error: brightness out of range (0-100).\n");
+		return;
+	}
+	led_nini_set_brightness((uint8_t)value);
+	printk("ledbright: %ld%% 已生效并持久化\n", value);
+}
+
+/* nini Phase 2：LED 绑定——物理位 LED1/2/3 各是什么色（0=R 1=G 2=B，须为排列），
+ * 换灯/色序不同免重编，重启保持。无参显示当前；'ledmap LED1 R LED2 G LED3 B' 全量指派
+ * （三位必须是 R/G/B 各一次，重复直接拒绝）；'ledmap LED1 R' 单点/两对=交换语义（点名位与
+ * 当前占目标色的位对调，永不产生重复）；'ledmap reset' 回板默认（LED1=R LED2=G LED3=B）。 */
+static void console_cmd_ledmap(size_t argc, char **argv)
+{
+	static const char color_names[3] = {'R', 'G', 'B'};
+
+	if (argc == 1) {
+		uint8_t cur[3];
+		led_nini_get_map(cur);
+		printk("ledmap: LED1=%c LED2=%c LED3=%c（物理位→色；ledmap [LEDx R|G|B ...] 改，reset 回默认）\n",
+		       color_names[cur[0]], color_names[cur[1]], color_names[cur[2]]);
+		return;
+	}
+	if (argc == 2 && strcmp(argv[1], "reset") == 0) {
+		static const uint8_t identity[3] = {0, 1, 2};
+		led_nini_set_map(identity);
+		printk("ledmap: 已回板默认 LED1=R LED2=G LED3=B 并持久化\n");
+		return;
+	}
+
+	size_t pairs = (argc - 1) / 2;
+	if ((argc - 1) % 2 != 0 || pairs < 1 || pairs > 3) {
+		printk("Error: 参数须成对：ledmap [LED1 R] [LED2 G] [LED3 B]，或 ledmap reset\n");
+		return;
+	}
+	int pp[3], cc[3];
+	for (size_t i = 0; i < pairs; i++) {
+		const char *pos = argv[1 + i * 2];
+		const char *col = argv[2 + i * 2];
+		pp[i] = strcmp(pos, "led1") == 0 ? 0 :
+		        strcmp(pos, "led2") == 0 ? 1 :
+		        strcmp(pos, "led3") == 0 ? 2 : -1;
+		cc[i] = (strlen(col) == 1 && col[0] == 'r') ? 0 :
+		        (strlen(col) == 1 && col[0] == 'g') ? 1 :
+		        (strlen(col) == 1 && col[0] == 'b') ? 2 : -1;
+		if (pp[i] < 0 || cc[i] < 0) {
+			printk("Error: 无法识别 '%s %s'——位须为 LED1/LED2/LED3，色须为 R/G/B\n", pos, col);
+			return;
+		}
+		for (size_t j = 0; j < i; j++) {
+			if (pp[j] == pp[i]) {
+				printk("Error: LED%d 被重复指定\n", pp[i] + 1);
+				return;
+			}
+		}
+	}
+
+	uint8_t next[3];
+	led_nini_get_map(next);
+	if (pairs == 3) {
+		/* 全量指派：严格校验为 R/G/B 排列（不允许重复/缺色） */
+		for (size_t i = 0; i < 3; i++) {
+			next[pp[i]] = (uint8_t)cc[i];
+		}
+		if (!led_nini_set_map(next)) {
+			printk("Error: 三位的色必须是 R/G/B 各一次（不允许重复/缺色）\n");
+			return;
+		}
+	} else {
+		/* 单点/两对=交换语义：被点名位与「当前占目标色的位」对调（天然不产生重复） */
+		for (size_t i = 0; i < pairs; i++) {
+			int p = pp[i];
+			uint8_t want = (uint8_t)cc[i];
+			if (next[p] == want) {
+				continue;
+			}
+			for (int holder = 0; holder < 3; holder++) {
+				if (next[holder] == want) {
+					next[holder] = next[p];
+					next[p] = want;
+					break;
+				}
+			}
+		}
+		if (!led_nini_set_map(next)) {
+			printk("Error: 绑定结果非法\n");
+			return;
+		}
+	}
+	printk("ledmap: LED1=%c LED2=%c LED3=%c 已生效并持久化\n",
+	       color_names[next[0]], color_names[next[1]], color_names[next[2]]);
+}
+#endif /* CONFIG_NINI_LED_DAILY */
 
 static void console_calibrate_acc(void)
 {
@@ -2675,6 +2784,11 @@ static const struct console_cmd console_cmds[] = {
 	{"battery", console_cmd_battery, CONSOLE_QUERY, 1, 7, NULL},
 	{"scan", console_cmd_scan, CONSOLE_MUTATION, 1, 1, NULL},
 	{"pwmclock", console_cmd_pwmclock, CONSOLE_MUTATION, 1, 2, "Usage: pwmclock [on|off|auto|status]\n"},
+#if CONFIG_NINI_LED_DAILY
+	/* nini Phase 2：LED 外观（亮度/映射）。QUERY 类：不打 LED 确认反馈，免得干扰正在观察的灯效。 */
+	{"ledbright", console_cmd_ledbright, CONSOLE_QUERY, 1, 2, "Usage: ledbright [0-100]\n"},
+	{"ledmap", console_cmd_ledmap, CONSOLE_QUERY, 1, 7, "Usage: ledmap [LEDx R|G|B ...] | reset\n"},
+#endif
 #ifdef CONFIG_NINI_DIAG
 	/* nini dev 诊断，默认不编译。QUERY 类：不打 LED 确认反馈，免得干扰正在观察的灯效/睡眠。 */
 	{"restdump", console_cmd_restdump, CONSOLE_QUERY, 1, 2, "Usage: restdump [1-120|off]\n"},

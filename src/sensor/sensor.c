@@ -715,6 +715,10 @@ static inline void sensor_rotate_sensor_vector_to_device_frame(const float *sens
  * callers invalidate the event epoch; they never reset these filters. */
 static struct sensor_rest_detector rest_detector;
 static atomic_t sensor_motion_discontinuity_pending;
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2 静止降亮：本次静息开始时刻（k_uptime_get 毫秒），随 resting 翻转写入。 */
+static int64_t sensor_rest_since_ms;
+#endif
 static struct {
 	uint32_t epoch;
 	bool epoch_valid, initialized, resting, previous_valid, frame_invalid;
@@ -912,6 +916,9 @@ static bool sensor_motion_observe(
 		if (sensor_motion_state.quiet_ms > SENSOR_REST_ENTER_STABLE_MS) {
 			sensor_motion_state.resting = true;
 			sensor_motion_state.motion_ms = 0;
+#if CONFIG_NINI_LED_DAILY
+			sensor_rest_since_ms = now;
+#endif
 			/* Start the fixed resting reference at the confirmed pose. */
 			memcpy(sensor_motion_state.reference_q, current_q, sizeof(sensor_motion_state.reference_q));
 		}
@@ -1021,6 +1028,21 @@ bool sensor_output_ready(void)
 	return atomic_get(&output_ready) && main_ok && sensor_fusion_init &&
 		!atomic_get(&main_suspended) && sensor_calibration_imu_ready();
 }
+
+#if CONFIG_NINI_LED_DAILY
+int64_t sensor_rest_duration_ms(void)
+{
+	if (!sensor_motion_state.resting) {
+		return 0;
+	}
+	int64_t now = k_uptime_get();
+	int64_t since = sensor_rest_since_ms;
+	if (since > now) {
+		return 0;
+	}
+	return now - since;
+}
+#endif
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 static const char *sensor_mag_display_name(int mag_id, uint16_t addr)

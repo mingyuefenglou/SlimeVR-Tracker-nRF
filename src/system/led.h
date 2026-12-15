@@ -159,4 +159,13 @@ void led_operation_publish(enum led_owner owner, bool ota_active, bool heated_ac
 void led_quiesce(void);
 void led_shutdown(void);
 
+#if CONFIG_NINI_LED_DAILY
+/* nini Phase 2：运行期亮度（0-100%，持久化 retained）与灯色映射
+ * （bind[i] = 物理位 LED1..3 上是什么色：0=R 1=G 2=B，须为排列）。 */
+void led_nini_set_brightness(uint8_t pct);
+uint8_t led_nini_get_brightness(void);
+bool led_nini_set_map(const uint8_t bind[3]);
+void led_nini_get_map(uint8_t bind[3]);
+#endif
+
 #endif
