@@ -399,6 +399,13 @@ void led_engine_operation(
 void led_engine_power(struct led_engine *e, enum led_power_state power, bool low, uint32_t now_ms)
 {
 	bool effective = low && power != LED_POWER_CHARGING;
+#if CONFIG_NINI_LED_DAILY
+	/* nini：低电事实进 nini_low（背景层 background_nini 消费），上游 LOW 窗口机制
+	 * 不启用——e->low 恒假使 LOW 抢占/event_fits 拒收/preview BUSY 全部自然惰性。 */
+	e->nini_low = effective;
+	e->power = power;
+	(void)now_ms;
+#else
 	if (effective && !e->low) {
 		e->low_due_ms = now_ms;
 	}
@@ -407,6 +414,7 @@ void led_engine_power(struct led_engine *e, enum led_power_state power, bool low
 	}
 	e->low = effective;
 	e->power = power;
+#endif
 }
 void led_engine_fault(
 	struct led_engine *e,
@@ -595,6 +603,27 @@ static struct led_selection foreground(struct led_engine *e, uint32_t now_ms)
 	}
 	return out;
 }
+#if CONFIG_NINI_LED_DAILY
+/* nini 状态轨背景（替换上游 background）：充电/充满/低电/工作绿起伏。
+ * 链路状态（配对/搜台/心跳）不在此产出——P2c 的链路轨并发负责。
+ * 低电移到背景层（旧版「低电=最低优先槽」语义）；充满+静默 → 状态轨熄灭。 */
+static struct led_selection background_nini(const struct led_engine *e)
+{
+	if (e->power != LED_POWER_BATTERY) {
+		enum led_semantic power = e->power == LED_POWER_CHARGING ? LED_CHARGING
+								: e->power == LED_POWER_CHARGED  ? LED_CHARGED
+																 : LED_EXTERNAL_POWER_UNKNOWN;
+		if (e->power == LED_POWER_CHARGED && e->nini_quiet) {
+			return selection(LED_NONE, LED_OWNER_POWER, 0, 0x50000004U, false, false);
+		}
+		return selection(power, LED_OWNER_POWER, 0, 0x50000000U + (uint32_t)power, false, false);
+	}
+	if (e->nini_low) {
+		return selection(LED_LOW_BATTERY, LED_OWNER_POWER, 0, 0x30000000U, false, false);
+	}
+	return selection(LED_NINI_WORK, LED_OWNER_SYSTEM, 0, 0x60000000U, false, false);
+}
+#else
 static struct led_selection background(const struct led_engine *e, uint32_t now_ms)
 {
 	if (e->power != LED_POWER_BATTERY) {
@@ -633,6 +662,7 @@ static struct led_selection background(const struct led_engine *e, uint32_t now_
 		false
 	);
 }
+#endif
 
 static struct led_selection ordinary(struct led_engine *e, uint32_t now_ms)
 {
@@ -642,7 +672,11 @@ static struct led_selection ordinary(struct led_engine *e, uint32_t now_ms)
 		cap_deadline(&out, now_ms, e->startup_origin_ms + LED_STARTUP_VISUAL_MS);
 		return out;
 	}
+#if CONFIG_NINI_LED_DAILY
+	return out.semantic != LED_NONE ? out : background_nini(e);
+#else
 	return out.semantic != LED_NONE ? out : background(e, now_ms);
+#endif
 }
 
 struct led_selection led_engine_select(struct led_engine *e, uint32_t now_ms)
@@ -812,6 +846,10 @@ chosen:
 	bool wall = out.semantic == LED_IDENTIFY || out.semantic == LED_EXIT_PENDING || out.semantic == LED_MANUAL_EXIT
 			 || out.semantic == LED_BUTTON_HOLD || out.semantic == LED_LOW_BATTERY || out.semantic == LED_STARTUP
 			 || out.network;
+#if CONFIG_NINI_LED_DAILY
+	/* nini 工作绿起伏走 20s 墙钟栅格：可见性变化不重置相位（P2c 蓝心跳错峰的前提）。 */
+	wall |= out.semantic == LED_NINI_WORK;
+#endif
 #ifdef CONFIG_LED_DEBUG
 	wall |= e->preview.status == LED_PREVIEW_ACTIVE && out.identity == 0x80000000U + e->preview.generation;
 #endif

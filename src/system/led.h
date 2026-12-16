@@ -56,6 +56,10 @@ enum led_semantic {
 	LED_BUTTON_HOLD,
 	LED_MANUAL_EXIT,
 	LED_STARTUP,
+#if CONFIG_NINI_LED_DAILY
+	LED_NINI_WORK,     /* nini 工作绿起伏（状态轨背景，20s 墙钟栅格 @0s） */
+	LED_NINI_PROGRESS, /* nini OTA 屏蔽提示：绿三角一次（P2d 由 system.c 发布） */
+#endif
 	LED_SEMANTIC_COUNT
 };
 
@@ -166,6 +170,8 @@ void led_nini_set_brightness(uint8_t pct);
 uint8_t led_nini_get_brightness(void);
 bool led_nini_set_map(const uint8_t bind[3]);
 void led_nini_get_map(uint8_t bind[3]);
+/* 充满静默开关：true=「插线+充满+无串口」静默，状态轨充满绿灯熄灭。 */
+void led_nini_power_quiet(bool quiet);
 #endif
 
 #endif

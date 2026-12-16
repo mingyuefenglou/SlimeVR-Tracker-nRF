@@ -3,7 +3,7 @@
 
 /* Explicit immutable envelopes, left-closed/right-open. Driver duration is not
  * appended to segments; worker evaluates current wall clock after every write. */
-enum segment_kind { SEGMENT_ON, SEGMENT_OFF, SEGMENT_UP, SEGMENT_DOWN, SEGMENT_LINEAR_DOWN };
+enum segment_kind { SEGMENT_ON, SEGMENT_OFF, SEGMENT_UP, SEGMENT_DOWN, SEGMENT_LINEAR_DOWN, SEGMENT_LINEAR_UP };
 struct segment {
 	uint16_t duration_ms;
 	uint8_t kind;
@@ -35,6 +35,21 @@ static const struct segment startup[] = {
 	{200, SEGMENT_ON}, {200, SEGMENT_OFF}, {200, SEGMENT_ON},
 	{200, SEGMENT_OFF}, {200, SEGMENT_ON}, {200, SEGMENT_OFF}
 };
+#if CONFIG_NINI_LED_DAILY
+/* nini 日常族形状（逐值复刻旧分支 breath_shape=线性三角；峰值由行为 level 承载）：
+ * 工作绿起伏 @0s（1200 升+1200 降，灭至 20s）/ 低电红（750+750，灭至 6s）/
+ * 故障红深呼吸（600+600，灭至 5s）/ OTA 蓝快呼吸（600+600 连续）/
+ * 完成全彩闪（150/150×4）/ OTA 屏蔽提示绿三角（600+600 一次）。 */
+static const struct segment nini_work[] = {{1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {17600, SEGMENT_OFF}};
+static const struct segment nini_low[] = {{750, SEGMENT_LINEAR_UP}, {750, SEGMENT_LINEAR_DOWN}, {4500, SEGMENT_OFF}};
+static const struct segment nini_fault[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}, {3800, SEGMENT_OFF}};
+static const struct segment nini_ota[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}};
+static const struct segment nini_success[] = {
+	{150, SEGMENT_ON}, {150, SEGMENT_OFF}, {150, SEGMENT_ON}, {150, SEGMENT_OFF},
+	{150, SEGMENT_ON}, {150, SEGMENT_OFF}, {150, SEGMENT_ON}, {150, SEGMENT_OFF}
+};
+static const struct segment nini_progress[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}};
+#endif
 static const struct timeline timelines[] = {
 	[LED_STYLE_SHORT] = {short_ack, 800, 2, false},
 	[LED_STYLE_SUCCESS] = {success, 2000, 8, false},
@@ -50,6 +65,15 @@ static const struct timeline timelines[] = {
 	[LED_STYLE_MANUAL_EXIT] = {manual_exit_ramp, LED_MANUAL_EXIT_VISUAL_MS, 3, false},
 	[LED_STYLE_BUTTON_HOLD] = {.hold = true},
 	[LED_STYLE_STARTUP] = {startup, LED_STARTUP_VISUAL_MS, 6, false},
+#if CONFIG_NINI_LED_DAILY
+	[LED_STYLE_NINI_WORK] = {nini_work, 20000, 3, false},
+	/* NINI_CHARGING 走特判（非零基线微呼吸），无段表 */
+	[LED_STYLE_NINI_LOW] = {nini_low, 6000, 3, false},
+	[LED_STYLE_NINI_FAULT] = {nini_fault, 5000, 3, false},
+	[LED_STYLE_NINI_OTA] = {nini_ota, 1200, 2, false},
+	[LED_STYLE_NINI_SUCCESS] = {nini_success, 1200, 8, false},
+	[LED_STYLE_NINI_PROGRESS] = {nini_progress, 1200, 2, false},
+#endif
 };
 _Static_assert(sizeof(timelines) / sizeof(timelines[0]) == LED_STYLE_COUNT, "LED style missing timeline");
 
@@ -102,6 +126,18 @@ struct led_envelope led_timeline(enum led_style style, uint32_t elapsed_ms, bool
 		out.next_ms = phase < 500 ? 500 - phase : 1000 - phase;
 		return out;
 	}
+#if CONFIG_NINI_LED_DAILY
+	if (style == LED_STYLE_NINI_CHARGING) {
+		/* 充电红微呼吸（复刻旧版 v = 1200 + breath_shape(now%3000,1500,1500,峰500)/2）：
+		 * 非零基线 1200 ± 0..250 三角摆动，3s 周期；段表表达不了基线偏移 → 特判。 */
+		uint32_t phase = elapsed_ms % 3000U;
+		uint32_t wob = phase < 1500U ? phase * 500U / 1500U : (3000U - phase) * 500U / 1500U;
+		out.value_pptt = 1200 + wob / 2;
+		out.next_ms = LED_FRAME_MS;
+		out.fading = true;
+		return out;
+	}
+#endif
 	const struct timeline *line = &timelines[style];
 	if (line->hold) {
 		out.value_pptt = 10000;
@@ -153,6 +189,10 @@ struct led_envelope led_timeline(enum led_style style, uint32_t elapsed_ms, bool
 			break;
 		case SEGMENT_LINEAR_DOWN:
 			out.value_pptt = (segment->duration_ms - phase_ms) * 10000U / segment->duration_ms;
+			out.fading = true;
+			break;
+		case SEGMENT_LINEAR_UP:
+			out.value_pptt = phase_ms * 10000U / segment->duration_ms;
 			out.fading = true;
 			break;
 		}

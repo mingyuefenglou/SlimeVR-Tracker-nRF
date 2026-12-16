@@ -216,7 +216,12 @@ void led_power_publish(enum led_power_state state, bool low)
 	uint32_t now_ms = local_ms();
 	k_spinlock_key_t key = k_spin_lock(&led_lock);
 	init_locked(now_ms);
+#if CONFIG_NINI_LED_DAILY
+	bool changed = !engine.quiesced
+				&& (engine.power != state || engine.nini_low != (low && state != LED_POWER_CHARGING));
+#else
 	bool changed = !engine.quiesced && (engine.power != state || engine.low != (low && state != LED_POWER_CHARGING));
+#endif
 	if (changed) {
 		led_engine_power(&engine, state, low, now_ms);
 	}
@@ -388,6 +393,20 @@ void led_nini_get_map(uint8_t bind[3])
 	led_hw_nini_get_map(colors);
 	for (int i = 0; i < 3; i++) {
 		bind[i] = (colors[i] >= 1 && colors[i] <= 3) ? (uint8_t)(colors[i] - 1) : 0;
+	}
+}
+
+/* 充满静默开关：power.c 的「插线+充满+无串口通讯」3 分钟计时（P2e）喂入。
+ * true=静默：状态轨充满绿灯熄灭（链路轨压制在 P2c 的 nini_link_select 一并处理）。 */
+void led_nini_power_quiet(bool quiet)
+{
+	k_spinlock_key_t key = k_spin_lock(&led_lock);
+	init_locked(local_ms());
+	bool changed = engine.nini_quiet != quiet;
+	engine.nini_quiet = quiet;
+	k_spin_unlock(&led_lock, key);
+	if (changed) {
+		k_sem_give(&led_changed);
 	}
 }
 #endif

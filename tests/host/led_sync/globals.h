@@ -30,4 +30,10 @@ int64_t k_uptime_ticks(void);
 int64_t k_uptime_get(void);
 int k_sem_take(struct k_sem *,k_timeout_t);
 int printk(const char *format,...);
+#if CONFIG_NINI_LED_DAILY
+/* nini 夹具：retained 最小桩（led.c 只碰 led_bright/led_bind/led_mode 三个字段） */
+struct retained_data { uint8_t led_bright; uint8_t led_bind[3]; uint8_t led_mode; };
+extern struct retained_data *const retained;
+void retained_update(void);
+#endif
 #endif

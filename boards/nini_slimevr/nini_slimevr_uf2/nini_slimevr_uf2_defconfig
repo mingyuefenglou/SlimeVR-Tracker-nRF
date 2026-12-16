@@ -37,6 +37,8 @@ CONFIG_SENSOR_DRV_MMC5983MA=y
 
 # nini Phase 2：LED 日常族（运行期 ledbright/ledmap、静止降亮、双轨行为）——仅本板开启
 CONFIG_NINI_LED_DAILY=y
+# nini 轨全本地相位（20s 墙钟栅格），不消费接收器时钟同步——关掉省 ~200B
+CONFIG_LED_NETWORK_SYNC=n
 
 #generate for adafruit uf2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y

@@ -57,6 +57,33 @@ bool led_hw_color_supported(enum led_physical_color color)
 {
 	return color>=LED_PHYSICAL_RED && color<=LED_PHYSICAL_WHITE && host_hardware.capability==LED_CAP_RGB_PWM;
 }
+#if CONFIG_NINI_LED_DAILY
+/* nini 运行期因子桩：记录 worker/API 设置的值供断言 */
+static struct retained_data host_retained_storage = {.led_bright = 25, .led_bind = {0, 1, 2}};
+struct retained_data *const retained = &host_retained_storage;
+void retained_update(void) {}
+static int64_t host_rest_duration_ms;
+static bool host_ota_active;
+int64_t sensor_rest_duration_ms(void) { return host_rest_duration_ms; }
+bool esb_ota_is_active(void) { return host_ota_active; }
+static uint16_t host_nini_dim = 10000, host_nini_global = 10000;
+static uint8_t host_nini_map[3] = {1, 2, 3};
+void led_hw_nini_set_global_limit(uint16_t pptt) { host_nini_global = pptt > 10000 ? 10000 : pptt; }
+void led_hw_nini_set_dim(uint16_t pptt) { host_nini_dim = pptt > 10000 ? 10000 : pptt; }
+bool led_hw_nini_set_map(const uint8_t colors[3])
+{
+	bool seen[4] = {false};
+	for (int i = 0; i < 3; i++) {
+		if (colors[i] < 1 || colors[i] > 3 || seen[colors[i]]) {
+			return false;
+		}
+		seen[colors[i]] = true;
+	}
+	memcpy(host_nini_map, colors, 3);
+	return true;
+}
+void led_hw_nini_get_map(uint8_t colors[3]) { memcpy(colors, host_nini_map, 3); }
+#endif
 static inline void host_reset(enum led_capability capability)
 {
 	memset(&engine,0,sizeof(engine)); initialized=false; hardware_quiesced=false;
@@ -67,6 +94,12 @@ static inline void host_reset(enum led_capability capability)
 	host_hardware=(struct led_hardware_info){.capability=capability,.global_limit_pptt=10000,
 		.board_limit_pptt=10000,.visible_min_pptt=1000,.gpio=capability==LED_CAP_MONO_GPIO};
 	host_role=LED_ROLE_NEUTRAL; host_value=host_level=0; host_color=-1;
+#if CONFIG_NINI_LED_DAILY
+	host_rest_duration_ms=0; host_ota_active=false;
+	host_nini_dim=10000; host_nini_global=10000;
+	host_nini_map[0]=1; host_nini_map[1]=2; host_nini_map[2]=3;
+	host_retained_storage=(struct retained_data){.led_bright=25, .led_bind={0, 1, 2}};
+#endif
 }
 static inline uint32_t host_step(uint32_t now_ms) { host_now_ms=now_ms; return led_worker_step(); }
 static inline struct led_token host_begin(enum led_owner owner,enum led_semantic state)

@@ -180,6 +180,9 @@
 		led-channel-colors = <1 2 3>;
 		led-channel-weights = <10000 10000 10000>;
 		led-brightness-limit-pptt = <10000>;
+		/* 三通道同亮上限（nini Phase 2 完成全彩闪 FULL role 用）：不放宽会把
+		 * 三通道各压到 1/3；单通道图案不受影响（通道上限仍由 ledbright 承载）。 */
+		led-total-limit-pptt = <30000>;
 
 		int0-gpios = <&gpio0 3 0>;
 		chg-gpios = <&gpio0 11 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;

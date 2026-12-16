@@ -996,6 +996,10 @@ static void test_nini_runtime_factors(void)
 	led_hw_nini_get_map(map);
 	assert(map[0] == 1 && map[1] == 2 && map[2] == 3);
 
+	/* FULL role（完成全彩闪）：三通道同写满额（total-limit 30000 不压），不走路由/映射 */
+	assert(led_hw_write(LED_ROLE_FULL, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000 && output[1] == 1000000 && output[2] == 1000000);
+
 	/* 交换红蓝：红→通道 2、绿→通道 1、蓝→通道 0；POWER 琥珀回退红（跟随映射） */
 	static const uint8_t swap_rb[3] = {3, 2, 1};
 	assert(led_hw_nini_set_map(swap_rb));
@@ -1009,6 +1013,9 @@ static void test_nini_runtime_factors(void)
 	assert(output[0] == 1000000 && !output[1] && !output[2]);
 	assert(led_hw_write(LED_ROLE_POWER, LED_LEVEL_NOTICE, 10000, -1, NULL));
 	assert(!output[0] && !output[1] && output[2] == 1000000);
+	/* 映射交换后 FULL 仍三通道同写（不走路由） */
+	assert(led_hw_write(LED_ROLE_FULL, LED_LEVEL_NOTICE, 10000, -1, NULL));
+	assert(output[0] == 1000000 && output[1] == 1000000 && output[2] == 1000000);
 	assert(led_hw_color_supported(LED_PHYSICAL_RED));
 	assert(led_hw_color_supported(LED_PHYSICAL_GREEN));
 	assert(led_hw_color_supported(LED_PHYSICAL_BLUE));

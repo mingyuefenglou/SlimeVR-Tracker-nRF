@@ -38,6 +38,15 @@ enum led_style {
 	LED_STYLE_MANUAL_EXIT,
 	LED_STYLE_BUTTON_HOLD,
 	LED_STYLE_STARTUP,
+#if CONFIG_NINI_LED_DAILY
+	LED_STYLE_NINI_WORK,     /* 三角 1200+1200ms @20s 栅格起点 */
+	LED_STYLE_NINI_CHARGING, /* 非零基线微呼吸（特判，非段表） */
+	LED_STYLE_NINI_LOW,      /* 三角 750+750ms，灭至 6s */
+	LED_STYLE_NINI_FAULT,    /* 三角 600+600ms，灭至 5s */
+	LED_STYLE_NINI_OTA,      /* 三角 600+600ms 连续，1.2s 周期 */
+	LED_STYLE_NINI_SUCCESS,  /* 150ms 亮/灭 ×4 */
+	LED_STYLE_NINI_PROGRESS, /* 三角 600+600ms 一次 */
+#endif
 	LED_STYLE_COUNT
 };
 enum led_role {
@@ -48,6 +57,9 @@ enum led_role {
 	LED_ROLE_NEUTRAL,
 	LED_ROLE_INTERACTION,
 	LED_ROLE_ACTIVITY,
+#if CONFIG_NINI_LED_DAILY
+	LED_ROLE_FULL, /* nini：三通道同写（完成全彩闪） */
+#endif
 	LED_ROLE_COUNT
 };
 /* Fade samples use the monotonic wall-clock grid, not producer wake times. */

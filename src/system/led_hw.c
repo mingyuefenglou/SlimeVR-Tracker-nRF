@@ -60,7 +60,12 @@ static const uint16_t channel_weights[] = DT_PROP(USER_NODE, led_channel_weights
 BUILD_ASSERT(HW_CHANNELS >= 1 && HW_CHANNELS <= 3, "LED channel count must be explicit and bounded");
 BUILD_ASSERT(HW_PRIMARY < HW_CHANNELS, "LED primary channel is outside descriptor");
 BUILD_ASSERT(HW_BOARD_LIMIT > 0 && HW_BOARD_LIMIT <= 10000, "Invalid LED board limit");
+#if CONFIG_NINI_LED_DAILY
+/* nini 全彩闪需要三通道同亮（FULL role），总量上限放宽到三通道满额；单通道图案不受影响。 */
+BUILD_ASSERT(HW_TOTAL_LIMIT > 0 && HW_TOTAL_LIMIT <= 30000, "Invalid LED aggregate duty limit");
+#else
 BUILD_ASSERT(HW_TOTAL_LIMIT > 0 && HW_TOTAL_LIMIT <= 10000, "Invalid LED aggregate duty limit");
+#endif
 BUILD_ASSERT(sizeof(channel_weights) / sizeof(channel_weights[0]) == HW_CHANNELS, "Missing channel weights");
 BUILD_ASSERT(HW_PIXEL || (HW_PWM != HW_GPIO), "Declare one explicit LED output transport");
 BUILD_ASSERT(
@@ -307,6 +312,15 @@ void led_hw_nini_get_map(uint8_t colors[3])
 
 static void color_direction(enum led_role role, int override, uint16_t direction[3])
 {
+#if CONFIG_NINI_LED_DAILY
+	/* nini FULL：三通道同写（完成全彩闪），不走路由/回退。 */
+	if (override < 0 && role == LED_ROLE_FULL) {
+		for (size_t index = 0; index < HW_CHANNELS; index++) {
+			direction[index] = 10000;
+		}
+		return;
+	}
+#endif
 	unsigned color;
 	if (override < 0 && (role == LED_ROLE_INTERACTION || role == LED_ROLE_ACTIVITY)) {
 		if (HW_RGB) {
