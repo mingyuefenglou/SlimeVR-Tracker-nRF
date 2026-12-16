@@ -154,9 +154,9 @@ static const struct led_behavior behaviors[] = {
 		.style = LED_STYLE_NINI_WORK, .role = LED_ROLE_POSITIVE, .level = 5000,
 		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
 	},
-	[BEHAVIOR_NINI_CHARGING] = { /* 充电红微呼吸：1200..1450，3s */
+	[BEHAVIOR_NINI_CHARGING] = { /* 充电红呼吸：600..3200，2s（2026-12-16 调强） */
 		.style = LED_STYLE_NINI_CHARGING, .role = LED_ROLE_NEGATIVE, .level = LED_LEVEL_NOTICE,
-		.extent = LED_LOOP, .duration_ms = 3000, .priority = LED_PRIORITY_BACKGROUND
+		.extent = LED_LOOP, .duration_ms = 2000, .priority = LED_PRIORITY_BACKGROUND
 	},
 	[BEHAVIOR_NINI_CHARGED] = { /* 充满绿 40% 常亮 */
 		.style = LED_STYLE_SOLID, .role = LED_ROLE_POSITIVE, .level = 4000,

@@ -970,11 +970,11 @@ static void test_nini_runtime_factors(void)
 	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
 	assert(output[0] == 1000000);
 
-	/* 静止降亮：乘 3333（原来的三分之一）；10000 恢复；上限钳制 */
-	led_hw_nini_set_dim(3333);
+	/* 静止降亮：乘 800（正常的 8% → 工作起伏峰 1% 占空）；10000 恢复；上限钳制 */
+	led_hw_nini_set_dim(800);
 	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
-	uint32_t expected = (uint32_t)((1000000ULL * ((1ULL << 32) * 3333 / 10000)) >> 32);
-	assert(expected == 333299); /* 1e6 * 3333/10000 = 333300 但 Q32 向下取整后为 333299 */
+	uint32_t expected = (uint32_t)((1000000ULL * ((1ULL << 32) * 800 / 10000)) >> 32);
+	assert(expected == 79999); /* 1e6 * 800/10000 = 80000，Q32 向下取整后 79999 */
 	assert(output[0] == expected);
 	led_hw_nini_set_dim(10000);
 	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));

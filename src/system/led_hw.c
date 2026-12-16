@@ -115,7 +115,8 @@ static struct led_hardware_info hardware = {
 #if CONFIG_NINI_LED_DAILY
 /* nini Phase 2 运行期因子（用户 2026-12-15 拍板）：
  * - 亮度：hardware.global_limit_pptt 由编译期常量变可变（ledbright，0-10000）。
- * - 静止降亮：nini_dim_pptt 乘数（静止 >3 分钟 → 3333 = 原来的三分之一；OTA 豁免由 worker 判）。
+ * - 静止降亮：nini_dim_pptt 乘数（静止 >3 分钟 → 800 = 正常的 8%，工作起伏峰 1% 占空；
+ *   OTA 豁免由 worker 判）。
  * - 调色：nini_phys_color[通道] = 语义色（DT 域 1=红 2=绿 3=蓝，R/G/B 排列），
  *   color_channel() 经它反查通道——写 PWM 前生效，权重仍绑物理通道（电气属性）。 */
 #define NINI_GLOBAL_LIMIT (hardware.global_limit_pptt)

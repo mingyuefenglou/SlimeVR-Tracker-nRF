@@ -567,9 +567,10 @@ static uint32_t led_worker_step(void)
 #endif
 	}
 #if CONFIG_NINI_LED_DAILY
-	/* 静止降亮（Phase 2）：静息超过 3 分钟乘 1/3；OTA 豁免；动即恢复。 */
+	/* 静止降亮（Phase 2）：静息超过 3 分钟乘 800/10000（正常的 8% → 工作起伏峰
+	 * 12.5%×8% = 1% 占空，用户 2026-12-16 拍板）；OTA 豁免；动即恢复。 */
 	led_hw_nini_set_dim(
-		(sensor_rest_duration_ms() > 180000 && !esb_ota_is_active()) ? 3333 : 10000
+		(sensor_rest_duration_ms() > 180000 && !esb_ota_is_active()) ? 800 : 10000
 	);
 #endif
 	const struct led_behavior *behavior = led_behavior_get(chosen.semantic);

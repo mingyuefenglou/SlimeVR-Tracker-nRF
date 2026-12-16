@@ -20,6 +20,7 @@
 #endif
 #ifdef CONFIG_NINI_DIAG /* nini dev 诊断，默认 n */
 #include "sensor/restdump.h"
+#include <hal/nrf_power.h>
 #endif
 #include "connection/esb.h"
 #include "connection/connection.h"
@@ -1833,6 +1834,28 @@ static void console_cmd_resttrace(size_t argc, char **argv)
 }
 
 /* nini wombypass 已随「USB 串口防睡」一起删除（2026-12-15 用户拍板：veto 机制不可靠，不需要）。 */
+/* nini otamark（dev 诊断）：读 GPREGRET 里的 OTA RAM 引擎阶段标记（OTA 失败后暖复位读）。
+ * 标记由 ota_ram_engine.c 写入：0xD0 进引擎 / 0xD1 数据收齐（算 CRC）/ 0xD2 VERIFY_OK /
+ * 0xD3 ACTIVATE 已受理 / 0xD4-D7 写 BL settings / 0xD8 完成 / 0xDE 收尾复位 /
+ * 0x57 recover（超时或失败→BL 进 UF2 恢复）。BL 对非魔法值不清 GPREGRET。 */
+static void console_cmd_otamark(size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	uint32_t mark = NRF_POWER->GPREGRET;
+	const char *meaning = "其他/非 RAM 引擎标记";
+	switch (mark) {
+	case 0xD0: meaning = "进 RAM 引擎（RECEIVING）"; break;
+	case 0xD1: meaning = "数据收齐（算 CRC）"; break;
+	case 0xD2: meaning = "VERIFY_OK（等 ACTIVATE）"; break;
+	case 0xD3: meaning = "ACTIVATE 已受理"; break;
+	case 0xD4: case 0xD5: case 0xD6: case 0xD7: meaning = "写 BL settings 中"; break;
+	case 0xD8: meaning = "完成（置 COMPLETE）"; break;
+	case 0xDE: meaning = "收尾复位（应已刷入新固件）"; break;
+	case 0x57: meaning = "recover（超时/失败→UF2 恢复）"; break;
+	}
+	printk("otamark: GPREGRET=0x%02X (%s)\n", mark, meaning);
+}
 #endif /* CONFIG_NINI_DIAG */
 
 #if CONFIG_NINI_LED_DAILY
@@ -2793,6 +2816,7 @@ static const struct console_cmd console_cmds[] = {
 	/* nini dev 诊断，默认不编译。QUERY 类：不打 LED 确认反馈，免得干扰正在观察的灯效/睡眠。 */
 	{"restdump", console_cmd_restdump, CONSOLE_QUERY, 1, 2, "Usage: restdump [1-120|off]\n"},
 	{"resttrace", console_cmd_resttrace, CONSOLE_QUERY, 1, 2, "Usage: resttrace [on|off]\n"},
+	{"otamark", console_cmd_otamark, CONSOLE_QUERY, 1, 1, NULL},
 #endif
 	{"calibrate", console_cmd_calibrate, CONSOLE_MUTATION, 1, 2, "Usage: calibrate [acc]\n"},
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION

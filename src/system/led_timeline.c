@@ -128,11 +128,12 @@ struct led_envelope led_timeline(enum led_style style, uint32_t elapsed_ms, bool
 	}
 #if CONFIG_NINI_LED_DAILY
 	if (style == LED_STYLE_NINI_CHARGING) {
-		/* 充电红微呼吸（复刻旧版 v = 1200 + breath_shape(now%3000,1500,1500,峰500)/2）：
-		 * 非零基线 1200 ± 0..250 三角摆动，3s 周期；段表表达不了基线偏移 → 特判。 */
-		uint32_t phase = elapsed_ms % 3000U;
-		uint32_t wob = phase < 1500U ? phase * 500U / 1500U : (3000U - phase) * 500U / 1500U;
-		out.value_pptt = 1200 + wob / 2;
+		/* 充电红呼吸（2026-12-16 上板反馈调强：原 1200±250/3s 太弱看不出）：
+		 * 基线 600、三角摆动 0..2600（1000 升 1000 降）、周期 2000ms → 600..3200
+		 * （ledbright 25% 下占空 1.5%..8%，明显但克制）。段表表达不了基线偏移 → 特判。 */
+		uint32_t phase = elapsed_ms % 2000U;
+		uint32_t wob = phase < 1000U ? phase * 2600U / 1000U : (2000U - phase) * 2600U / 1000U;
+		out.value_pptt = 600 + wob;
 		out.next_ms = LED_FRAME_MS;
 		out.fading = true;
 		return out;
