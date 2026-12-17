@@ -1344,6 +1344,17 @@ static void print_button_help(void)
 {
 	printk("Button Functions (current build):\n");
 #if CONSOLE_BUTTON_EXISTS
+#if CONFIG_NINI_LED_DAILY
+	printk("  Short press (1x):          No action\n");
+	printk("  Quick press (2x):          Calibrate sensor ZRO\n");
+	printk("  Quick press (3x):          Clear pairing (persistent)\n");
+	printk("  Hold 2-6 s, release:       Power off\n");
+	printk("  Hold 6-10 s, release:      Enter DFU bootloader\n");
+	printk("  Hold 10-12 s, release:     Cancel\n");
+	printk("  Hold 12 s:                 Reboot (blocked in test mode)\n");
+	printk("  Hold 1.2-2 s, release:     Cancel (grace window)\n");
+	printk("  During OTA:                All button actions blocked\n");
+#else
 	printk("  Short press (1x):          Reboot (blocked in test mode)\n");
 #if CONFIG_USER_EXTRA_ACTIONS
 	printk("  Quick press (2x):          Calibrate sensor ZRO\n");
@@ -1376,6 +1387,7 @@ static void print_button_help(void)
 	printk("  Hold while USB connects:   Enter DFU bootloader\n");
 #endif
 	printk("  During OTA:                Button actions are blocked\n");
+#endif /* CONFIG_NINI_LED_DAILY */
 #else
 	printk("  No sw0 button is defined for this board\n");
 #endif

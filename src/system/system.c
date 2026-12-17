@@ -1399,7 +1399,9 @@ bool button_read(void)
 }
 
 #if BUTTON_EXISTS
+#if !CONFIG_NINI_LED_DAILY
 static int sys_button_reboot(uint32_t generation);
+#endif
 static int sys_button_shutdown(int64_t original_press_time, uint32_t hold_generation);
 #endif
 #if BUTTON_EXISTS || HEATED_BUTTON_EXISTS
@@ -1481,6 +1483,20 @@ static void button_thread(void)
 			tracker_event_notice(TRACKER_EVENT_KIND_BUTTON, BUTTON_CLICK_GROUP,
 				(uint8_t)(num_presses < 255 ? num_presses : 255));
 			tracker_events_notify();
+#if CONFIG_NINI_LED_DAILY
+			/* nini SW0 阶梯（P2d）：1 击=无动作；2 击=IMU 零偏校准；3 击=持久清除配对；
+			 * ≥4 无动作。确认灯走上面的计数车（150/150×n；2 绿 3 蓝）。 */
+			if (ota_busy) {
+				LOG_INF("Button action blocked by OTA");
+				led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_REJECTED);
+			} else if (num_presses == 2) {
+				LOG_INF("IMU calibration requested");
+				sensor_request_calibration();
+			} else if (num_presses == 3) {
+				LOG_INF("Pairing reset requested");
+				(void)esb_clear_pair();
+			}
+#else
 			if (ota_busy) {
 				LOG_INF("Button action blocked by OTA");
 				led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_REJECTED);
@@ -1497,6 +1513,7 @@ static void button_thread(void)
 				sys_reset_mode(num_presses - 1);
 			}
 #endif
+#endif
 			num_presses = 0;
 		}
 		if (qualified_hold)
@@ -1505,7 +1522,12 @@ static void button_thread(void)
 				LOG_INF("Button hold blocked by OTA");
 				led_button_hold(hold_generation, false, 0);
 				button_press_cancel(original_press_time);
+#if CONFIG_NINI_LED_DAILY
+				/* nini：OTA 中长按提示绿三角一次（LED_NINI_PROGRESS）而非拒绝。 */
+				led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_NINI_PROGRESS);
+#else
 				led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_REJECTED);
+#endif
 			} else {
 				int err = sys_button_shutdown(original_press_time, hold_generation);
 				/* Only this recognized gesture may be consumed. A new ISR input
@@ -1656,7 +1678,7 @@ static int sys_manual_exit_request(bool reboot, uint32_t request, uint32_t hold_
 	return err;
 }
 
-#if BUTTON_EXISTS
+#if BUTTON_EXISTS && !CONFIG_NINI_LED_DAILY
 static int sys_button_reboot(uint32_t generation)
 {
 	return sys_manual_exit_request(true, led_request_id(), generation);
@@ -1665,6 +1687,87 @@ static int sys_button_reboot(uint32_t generation)
 
 static int sys_button_shutdown(int64_t original_press_time, uint32_t hold_generation)
 {
+#if CONFIG_NINI_LED_DAILY
+	/* nini SW0 阶梯（P2d）：按住时长分区，松手派发。
+	 * [1.2s,2s) 宽限=无动作；[2s,6s) 关机；[6s,10s) 渐灭后 DFU；[10s,12s) 取消；
+	 * 按满 12s=渐灭+重启（test mode 拒绝）。分区预告灯由 LED 侧按 press 原点出。 */
+	uint32_t request = led_request_id();
+	for (;;) {
+		if (!button_read()) {
+			break;
+		}
+#if BUTTON_EXISTS
+		unsigned int key = irq_lock();
+		bool original_still_pressed = press_generation
+			? press_generation == hold_generation && press_time == original_press_time
+			: !hold_generation && original_press_time == 0;
+		irq_unlock(key);
+		if (!original_still_pressed) {
+			break;
+		}
+#endif
+		int64_t age = k_uptime_get() - original_press_time;
+		if (age >= 12000) {
+			/* 按满 12s：重启（最后手段，须按到底） */
+			if (hold_generation) {
+				led_button_hold(hold_generation, false, 0);
+			}
+			if (test_mode_get()) {
+				LOG_INF("Button reboot blocked by test mode");
+				led_request_event(LED_OWNER_SYSTEM, request, led_event_id(), LED_REJECTED);
+				return 1;
+			}
+			LOG_INF("Button hold 12 s: reboot");
+			return sys_manual_exit_request(true, request, 0);
+		}
+		k_msleep(20);
+	}
+#if BUTTON_EXISTS
+	button_release_consume(original_press_time);
+#endif
+	if (hold_generation) {
+		led_button_hold(hold_generation, false, 0);
+	}
+	int64_t age = k_uptime_get() - original_press_time;
+	if (age < 2000) {
+		/* [1.2s,2s) 宽限窗松手 = 取消（反悔机会） */
+		LOG_INF("Button hold canceled (grace window)");
+		led_request_event(LED_OWNER_SYSTEM, request, led_event_id(), LED_CANCELLED);
+		return 1;
+	}
+	if (age < 6000) {
+		/* [2s,6s) 松手 = 关机（渐灭后 off） */
+		LOG_INF("Button hold: shutdown");
+#if USER_SHUTDOWN_ENABLED
+		reboot_counter_write(0);
+#endif
+		return sys_manual_exit_request(!USER_SHUTDOWN_ENABLED, request, 0);
+	}
+	if (age < 10000) {
+#if DFU_EXISTS
+		/* [6s,10s) 松手 = 渐灭后进 DFU bootloader */
+		LOG_INF("Button hold: enter DFU");
+		if (led_output_enabled()) {
+			struct led_token exit = led_begin(LED_OWNER_SYSTEM, request);
+			if (led_state(exit, 1, LED_MANUAL_EXIT) == LED_ADMITTED) {
+				int64_t start = k_uptime_get();
+				while (k_uptime_get() - start < LED_MANUAL_EXIT_MS) {
+					k_msleep(20);
+				}
+			}
+		}
+		sys_enter_dfu(false);
+		return 0;
+#else
+		led_request_event(LED_OWNER_SYSTEM, request, led_event_id(), LED_CANCELLED);
+		return 1;
+#endif
+	}
+	/* [10s,12s) 松手 = 取消（重启须按满 12s，防误触） */
+	LOG_INF("Button hold canceled (reboot needs full 12 s)");
+	led_request_event(LED_OWNER_SYSTEM, request, led_event_id(), LED_CANCELLED);
+	return 1;
+#else
 	int64_t start_time = k_uptime_get();
 	uint32_t request = led_request_id();
 	bool feedback_allowed = sys_exit_feedback_allowed(!USER_SHUTDOWN_ENABLED);
@@ -1704,6 +1807,7 @@ static int sys_button_shutdown(int64_t original_press_time, uint32_t hold_genera
 	(void)original_press_time;
 #endif
 	return sys_manual_exit_request(!USER_SHUTDOWN_ENABLED, request, hold_generation);
+#endif
 }
 
 int sys_user_shutdown(void)

@@ -193,6 +193,13 @@ static void test_timeline_anchors(void)
 	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 12400, false, false).value_pptt == 0);
 	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 13600, false, false).value_pptt == 5000);
 	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 15400, false, false).value_pptt == 0);
+
+	/* 按住分区预告时间轴（P2d）：<1.2s 常亮 8000；≥1.2s 100/100 方波（role 由 worker 改） */
+	assert(led_timeline(LED_STYLE_BUTTON_HOLD, 0, false, false).value_pptt == 8000);
+	assert(led_timeline(LED_STYLE_BUTTON_HOLD, 1199, false, false).value_pptt == 8000);
+	assert(led_timeline(LED_STYLE_BUTTON_HOLD, 1200, false, false).value_pptt == 10000);
+	assert(led_timeline(LED_STYLE_BUTTON_HOLD, 1300, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_BUTTON_HOLD, 1400, false, false).value_pptt == 10000);
 }
 
 /* 链路轨（P2c）：双写/压制矩阵/栅格相位 */
@@ -291,6 +298,52 @@ static void test_link_track(void)
 	assert(host_role_b == LED_ROLE_LINK && host_level_b == 5000);
 }
 
+/* P2d 按钮灯语：分区预告（蓝→绿→蓝→红）+ 连击确认（150/150×n，2 绿 3 蓝）+ 链路轨压制 */
+static void test_button_feedback(void)
+{
+	host_reset(LED_CAP_TRI_DISCRETE);
+	publish_link_facts(true, true, true);
+	uint32_t gen = led_button_input();
+	assert(led_button_hold(gen, true, 1000) == LED_ADMITTED);
+	host_step(1100); /* age 100 <1200：蓝 80% 常亮；按住期间链路轨被压 */
+	assert(engine.winner.semantic == LED_BUTTON_HOLD);
+	assert(host_role == LED_ROLE_LINK && host_value == 8000 && host_level == LED_LEVEL_NOTICE);
+	assert(!host_dual);
+	host_step(2200); /* age 1200：绿闪窗口 */
+	assert(engine.winner.semantic == LED_BUTTON_HOLD);
+	assert(host_role == LED_ROLE_POSITIVE && host_value == 10000);
+	host_step(7000); /* age 6000：蓝闪 */
+	assert(host_role == LED_ROLE_LINK);
+	host_step(11000); /* age 10000：红闪 */
+	assert(host_role == LED_ROLE_NEGATIVE && host_value == 10000);
+	assert(led_button_hold(gen, false, 0) == LED_ADMITTED);
+	host_step(12000); /* 松手回双写（WORK+LINK） */
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+
+	/* 连击确认：2 击 → 绿双闪 150/150（120ms 黑间隔后起播） */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	gen = led_button_input();
+	assert(led_button_group(gen, 2) == LED_ADMITTED);
+	host_step(100);
+	assert(engine.winner.button_count == 2 && host_value == 0); /* 黑间隔窗内 */
+	host_step(230); /* origin 220，elapsed 10 → 亮 */
+	assert(host_role == LED_ROLE_POSITIVE && host_value == 10000);
+	host_step(380); /* elapsed 160 → 灭段 */
+	assert(host_value == 0);
+	host_step(530); /* elapsed 310：第二击亮段 */
+	assert(host_value == 10000 && host_role == LED_ROLE_POSITIVE);
+	host_step(820); /* elapsed 600 = 2×300：列车结束 */
+	assert(host_value == 0);
+
+	/* 3 击 → 蓝三闪 */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	gen = led_button_input();
+	assert(led_button_group(gen, 3) == LED_ADMITTED);
+	host_step(100);
+	host_step(230);
+	assert(engine.winner.button_count == 3 && host_role == LED_ROLE_LINK && host_value == 10000);
+}
+
 /* 运行期因子：静止降亮（OTA 豁免）/等待上限/亮度与映射 API */
 static void test_runtime_factors(void)
 {
@@ -336,14 +389,72 @@ static void test_runtime_factors(void)
 	assert(led_nini_set_map((uint8_t[]){0, 1, 2}));
 }
 
+#if CONFIG_LED_NETWORK_SYNC
+/* A（P2c 补）：LED 网络同步——WORK/LINK/CHARGING 相位跟接收器网络时间（多机同闪），
+ * 无网络回落本地墙钟。led_clock_raw 的 offset 是 led.c 静态量：本函数独占其初态
+ * （其余用例全程 network 不可用、不建立 offset），且排在最后运行。 */
+static void test_network_phase(void)
+{
+	host_reset(LED_CAP_TRI_DISCRETE);
+	host_network_available = true;
+	/* 16384 ticks = 500ms 相位的网络时间：本地 5000ms 相位本是 WORK 灭段，网络相位 500ms */
+	host_network_raw = 16384;
+	host_step(5000);
+	assert(engine.winner.semantic == LED_NINI_WORK);
+	assert(host_value == 500 * 10000 / 1200);
+
+	/* 链路轨同网络相位：10600ms → LINK_LIVE 升段 600/1200 → 5000；WORK 同相位灭段 */
+	publish_link_facts(true, true, true);
+	host_network_raw = 347350; /* floor(347350*1000/32768)=10600ms 相位 */
+	host_step(5010);
+	assert(host_dual);
+	assert(host_value_a == 0 && host_value_b == 5000);
+
+	/* 充电 5s 循环同网络相位：1000ms → 升段 1000/1800 → 5555 */
+	host_network_raw = 32768; /* 1000ms */
+	led_power_publish(LED_POWER_CHARGING, false);
+	host_step(5020);
+	assert(engine.winner.semantic == LED_CHARGING);
+	assert(host_value_a == 1000 * 10000 / 1800);
+	assert(host_value_b == 0); /* 链路轨同相位 1000ms → 灭段 */
+
+	/* 断网回落本地：先把 offset 归零（raw=本地 ticks 同步一次），再关闭网络 */
+	host_network_raw = led_sync_kernel_ticks(k_uptime_ticks(), CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+	host_step(host_now_ms);
+	host_network_available = false;
+	led_power_publish(LED_POWER_BATTERY, false);
+	publish_link_facts(false, false, false);
+	host_step(600);
+	uint32_t lp = led_sync_phase_ms(
+		led_sync_kernel_ticks(k_uptime_ticks(), CONFIG_SYS_CLOCK_TICKS_PER_SEC), 20000);
+	assert(lp < 1200);
+	assert(engine.winner.semantic == LED_NINI_WORK);
+	assert(host_value == lp * 10000 / 1200);
+}
+#endif
+
 int main(void)
 {
+#if CONFIG_LED_NETWORK_SYNC
+	/* SYNC 构建只跑网络相位夹具（其它用例的本地相位断言在 tick 截断下会偏 1ms）。 */
+	(void)test_background_mapping;
+	(void)test_reshaped_semantics;
+	(void)test_nini_events;
+	(void)test_link_track;
+	(void)test_button_feedback;
+	(void)test_timeline_anchors;
+	(void)test_runtime_factors;
+	test_network_phase();
+	puts("nini daily LED: network phase sync (WORK/LINK/CHARGING + local fallback) passed");
+#else
 	test_background_mapping();
 	test_reshaped_semantics();
 	test_nini_events();
 	test_link_track();
+	test_button_feedback();
 	test_timeline_anchors();
 	test_runtime_factors();
 	puts("nini daily LED: background mapping/wall grid/reshaped semantics/timeline/runtime factors passed");
+#endif
 	return 0;
 }

@@ -5,7 +5,7 @@ DEPS = Makefile test_led_sync.c test_runtime.h globals.h ../../../src/system/led
 	../../../src/system/led_internal.h ../../../src/system/led_policy.h ../../../src/system/led_sync.h $(CORE) \
 	connection/esb.h $(wildcard zephyr/*.h zephyr/*/*.h)
 NINI_DEPS = test_nini.c sensor/sensor.h system/esb_ota.h
-BINS = test_semantic_local test_semantic_sync test_semantic_nrf54 test_semantic_debug test_nini
+BINS = test_semantic_local test_semantic_sync test_semantic_nrf54 test_semantic_debug test_nini test_nini_sync
 .PHONY: check clean
 check: $(BINS)
 	@set -e; for test in $(BINS); do ./$$test; done
@@ -19,5 +19,7 @@ test_semantic_debug: $(DEPS)
 	$(CC) $(CFLAGS) -I. -DCONFIG_LED_DEBUG=1 -o $@ test_led_sync.c $(CORE)
 test_nini: $(DEPS) $(NINI_DEPS)
 	$(CC) $(CFLAGS) -I. -DCONFIG_NINI_LED_DAILY=1 -o $@ test_nini.c $(CORE)
+test_nini_sync: $(DEPS) $(NINI_DEPS)
+	$(CC) $(CFLAGS) -I. -DCONFIG_NINI_LED_DAILY=1 -DCONFIG_LED_NETWORK_SYNC=1 -o $@ test_nini.c $(CORE)
 clean:
 	$(RM) $(BINS)

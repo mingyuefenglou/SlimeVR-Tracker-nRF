@@ -609,16 +609,24 @@ static struct led_selection foreground(struct led_engine *e, uint32_t now_ms)
  * 低电移到背景层（旧版「低电=最低优先槽」语义）；充满 10 分钟自动关机在 power.c。 */
 static struct led_selection background_nini(const struct led_engine *e)
 {
+#if CONFIG_LED_NETWORK_SYNC
+	/* 网络相位（接收器时钟）：多机绿起伏/蓝心跳/充电循环同相同闪；无网络自动回落本地墙钟。 */
+	const bool net = true;
+#else
+	const bool net = false;
+#endif
 	if (e->power != LED_POWER_BATTERY) {
 		enum led_semantic power = e->power == LED_POWER_CHARGING ? LED_CHARGING
 								: e->power == LED_POWER_CHARGED  ? LED_CHARGED
 																 : LED_EXTERNAL_POWER_UNKNOWN;
-		return selection(power, LED_OWNER_POWER, 0, 0x50000000U + (uint32_t)power, false, false);
+		/* 充电域走网络相位（上游 CHARGING 同款）：多机 5s 循环同相同闪，且不随可见性重置。 */
+		return selection(power, LED_OWNER_POWER, 0, 0x50000000U + (uint32_t)power, false, net);
 	}
 	if (e->nini_low) {
 		return selection(LED_LOW_BATTERY, LED_OWNER_POWER, 0, 0x30000000U, false, false);
 	}
-	return selection(LED_NINI_WORK, LED_OWNER_SYSTEM, 0, 0x60000000U, false, false);
+	/* 工作绿起伏走网络相位（接收器时钟）：多机 20s 栅格同相同闪；无网络时回落本地墙钟。 */
+	return selection(LED_NINI_WORK, LED_OWNER_SYSTEM, 0, 0x60000000U, false, net);
 }
 /* nini 链路轨（P2c）：主赢家为背景层且有射频需求时铺蓝心跳——
  * 故障/按键/事件/OTA/校准/STARTUP 等非 BACKGROUND 赢家自动把链路轨压掉。

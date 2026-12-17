@@ -572,6 +572,21 @@ static uint32_t led_worker_step(void)
 	struct led_envelope envelope = {.next_ms = UINT32_MAX};
 	enum led_role role = behavior ? behavior->role : LED_ROLE_NEUTRAL;
 	uint16_t level = behavior ? behavior->level : LED_LEVEL_NOTICE;
+#if CONFIG_NINI_LED_DAILY
+	/* P2d 灯语改写：按住分区预告（蓝<1.2s→绿[1.2,6)→蓝[6,10)→红≥10s）与连击确认（2 绿 3 蓝）。 */
+	if (chosen.semantic == LED_BUTTON_HOLD) {
+		uint32_t hold_age = now_ms - chosen.origin_ms;
+		role = hold_age >= 10000U ? LED_ROLE_NEGATIVE
+			: hold_age >= 6000U   ? LED_ROLE_LINK
+			: hold_age >= 1200U   ? LED_ROLE_POSITIVE
+								  : LED_ROLE_LINK;
+	}
+	if (chosen.button_count == 2) {
+		role = LED_ROLE_POSITIVE;
+	} else if (chosen.button_count == 3) {
+		role = LED_ROLE_LINK;
+	}
+#endif
 	bool before_origin = !chosen.network && chosen.finite && (int32_t)(now_ms - chosen.origin_ms) < 0;
 	if (color_override >= 0) {
 		envelope.value_pptt = 10000;
@@ -627,7 +642,20 @@ static uint32_t led_worker_step(void)
 		if (!link_behavior) {
 			link_on = false;
 		} else {
+#if CONFIG_LED_NETWORK_SYNC
+			/* 链路轨与主轨同一时间基（接收器网络相位；无网络回落本地墙钟）。 */
+			uint32_t link_raw = led_clock_raw();
+			link_env = led_timeline_behavior(
+				link_behavior, led_sync_phase_ms(link_raw, link_behavior->duration_ms),
+				hardware.gpio, false
+			);
+			uint32_t link_wrap = led_sync_wrap_ms(link_raw);
+			if (link_wrap < wait_ms) {
+				wait_ms = link_wrap;
+			}
+#else
 			link_env = led_timeline_behavior(link_behavior, now_ms, hardware.gpio, false);
+#endif
 			if (link_env.next_ms < wait_ms) {
 				wait_ms = link_env.next_ms;
 			}

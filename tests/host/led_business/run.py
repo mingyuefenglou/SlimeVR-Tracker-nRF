@@ -60,6 +60,8 @@ button_production = "\n".join(function(system, name) for name in (
     "button_interrupt_handler", "button_press_cancel", "button_status_clear_if_idle", "button_thread",
 ))
 button_production = function(status, "status_ready") + "\n" + button_production
+# P2d SW0 阶梯夹具：只抽 sys_button_shutdown（nini 分支直接驱动，其余全桩）。
+ladder_production = function(system, "sys_button_shutdown") + "\n"
 manual_production = function(system, "sys_enter_poweroff") + "\n"
 manual_production += "\n".join(function(power, name) for name in (
     "sys_power_state_request", "sys_request_system_off", "sys_request_system_reboot", "sys_user_reboot",
@@ -98,6 +100,7 @@ with tempfile.TemporaryDirectory(prefix="tracker-led-business-") as directory:
     (temporary / "production.inc").write_text(production)
     (temporary / "ota_production.inc").write_text(ota_production)
     (temporary / "button_production.inc").write_text(button_production)
+    (temporary / "ladder_production.inc").write_text(ladder_production)
     (temporary / "manual_production.inc").write_text(manual_production)
     (temporary / "status_fault_production.inc").write_text(status_fault_production)
     (temporary / "sensor_fault_production.inc").write_text(sensor_fault_production)
@@ -115,6 +118,8 @@ with tempfile.TemporaryDirectory(prefix="tracker-led-business-") as directory:
         ("test_manual_exit.c", ("-DCONFIG_USER_EXTRA_ACTIONS=0", "-DUSER_SHUTDOWN_ENABLED=1")),
         ("test_manual_exit.c", ("-DCONFIG_USER_EXTRA_ACTIONS=1", "-DUSER_SHUTDOWN_ENABLED=1")),
         ("test_manual_exit.c", ("-DCONFIG_USER_EXTRA_ACTIONS=1", "-DUSER_SHUTDOWN_ENABLED=0")),
+        ("test_button_ladder.c", ("-DCONFIG_NINI_LED_DAILY=1", "-DUSER_SHUTDOWN_ENABLED=1")),
+        ("test_button_nini.c", ("-DCONFIG_NINI_LED_DAILY=1", "-DUSER_SHUTDOWN_ENABLED=1")),
     )
     if args.fixture and args.fixture not in {fixture for fixture, _ in fixtures}:
         parser.error(f"unknown fixture: {args.fixture}")

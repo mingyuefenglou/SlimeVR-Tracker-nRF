@@ -125,6 +125,19 @@ struct led_envelope led_timeline(enum led_style style, uint32_t elapsed_ms, bool
 		return out;
 	}
 	if (style == LED_STYLE_BUTTON_HOLD) {
+#if CONFIG_NINI_LED_DAILY
+		/* nini 分区预告（P2d）：按住 <1.2s 常亮 value 8000（蓝 80%）；≥1.2s 100/100ms 方波。
+		 * 分区颜色（role）由 worker 按按住时长改写：蓝→绿→蓝→红。 */
+		if (elapsed_ms < LED_BUTTON_HOLD_MS) {
+			out.value_pptt = 8000;
+			out.next_ms = LED_BUTTON_HOLD_MS - elapsed_ms;
+			return out;
+		}
+		uint32_t phase = elapsed_ms % 200U;
+		out.value_pptt = phase < 100 ? 10000 : 0;
+		out.next_ms = phase < 100 ? 100 - phase : 200 - phase;
+		return out;
+#else
 		if (elapsed_ms < LED_BUTTON_HOLD_MS) {
 			out.value_pptt = 10000;
 			out.next_ms = LED_BUTTON_HOLD_MS - elapsed_ms;
@@ -138,6 +151,7 @@ struct led_envelope led_timeline(enum led_style style, uint32_t elapsed_ms, bool
 		out.value_pptt = phase < 500 ? 10000 : 0;
 		out.next_ms = phase < 500 ? 500 - phase : 1000 - phase;
 		return out;
+#endif
 	}
 	const struct timeline *line = &timelines[style];
 	if (line->hold) {
@@ -223,10 +237,22 @@ struct led_envelope led_timeline_button_count(uint32_t count, uint32_t elapsed_m
 	if (!count || count > LED_BUTTON_GROUP_MAX || elapsed_ms >= count * LED_BUTTON_CYCLE_MS) {
 		return (struct led_envelope){.next_ms = UINT32_MAX, .complete = true};
 	}
+#if CONFIG_NINI_LED_DAILY
+	/* nini 连击确认（P2d）：150ms 亮/150ms 灭 × n；role 由 worker 按 count 改写（2 绿 3 蓝）。 */
+	if (elapsed_ms >= count * 300U) {
+		return (struct led_envelope){.next_ms = UINT32_MAX, .complete = true};
+	}
+	uint32_t phase_ms = elapsed_ms % 300U;
+	return (struct led_envelope){
+		.value_pptt = phase_ms < 150 ? 10000 : 0,
+		.next_ms = phase_ms < 150 ? 150 - phase_ms : 300 - phase_ms
+	};
+#else
 	/* Exact N-count confirmations stay at 2Hz, independent of finite ACK glyphs. */
 	uint32_t phase_ms = elapsed_ms % LED_BUTTON_CYCLE_MS;
 	return (struct led_envelope){
 		.value_pptt = phase_ms < 80 ? 10000 : 0,
 		.next_ms = phase_ms < 80 ? 80 - phase_ms : LED_BUTTON_CYCLE_MS - phase_ms
 	};
+#endif
 }

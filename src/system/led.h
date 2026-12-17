@@ -111,7 +111,12 @@ enum led_admission led_button_group(uint32_t generation, uint32_t count);
  * delayed producer publication time. Repeated active generation never restarts
  * the full-on/1s marker/linear fade/held blink sequence. Inactive ignores
  * started_ms. Stale generations cannot resurrect cancelled feedback. */
+#if CONFIG_NINI_LED_DAILY
+/* nini SW0 阶梯（P2d）：<1.2s 单击/连击；长按识别阈值 1.2s（= BTN_CLICK_MAX）。 */
+#define LED_BUTTON_HOLD_MS 1200U
+#else
 #define LED_BUTTON_HOLD_MS 1000U
+#endif
 enum led_admission led_button_hold(uint32_t generation, bool active, uint32_t started_ms);
 /* Button-only generation-safe handoff. A qualified active physical press keeps
  * its threshold-origin marker/fade phase; no release replay. Admitted handoff
