@@ -620,6 +620,19 @@ static struct led_selection background_nini(const struct led_engine *e)
 	}
 	return selection(LED_NINI_WORK, LED_OWNER_SYSTEM, 0, 0x60000000U, false, false);
 }
+/* nini 链路轨（P2c）：主赢家为背景层且有射频需求时铺蓝心跳——
+ * 故障/按键/事件/OTA/校准/STARTUP 等非 BACKGROUND 赢家自动把链路轨压掉。
+ * paired && healthy → 单拍 LIVE；否则（未配对/断链）→ 双拍 WAIT。origin=0 恒用墙钟栅格。 */
+static void nini_link_select(struct led_engine *e)
+{
+	e->link_winner = selection(LED_NONE, LED_OWNER_RADIO, 0, 0, false, false);
+	if (e->winner.priority == LED_PRIORITY_BACKGROUND && e->connection.radio_required) {
+		enum led_semantic link = (e->connection.paired && e->connection.healthy)
+								? LED_NINI_LINK_LIVE
+								: LED_NINI_LINK_WAIT;
+		e->link_winner = selection(link, LED_OWNER_RADIO, 0, 0x70000000U, false, false);
+	}
+}
 #else
 static struct led_selection background(const struct led_engine *e, uint32_t now_ms)
 {
@@ -871,6 +884,9 @@ chosen:
 	}
 #endif
 	e->winner = out;
+#if CONFIG_NINI_LED_DAILY
+	nini_link_select(e);
+#endif
 	return out;
 }
 void led_engine_black(struct led_engine *e, uint32_t now_ms, bool black, bool success)

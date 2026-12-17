@@ -600,14 +600,6 @@ static uint32_t led_worker_step(void)
 	if (envelope.next_ms < wait_ms) {
 		wait_ms = envelope.next_ms;
 	}
-	if (envelope.fading) {
-		/* Producer wakes must not shift the next absolute frame-grid deadline;
-		 * pixel BREATHE carry is spent once per successful visible slot. */
-		uint32_t frame_wait = LED_FRAME_MS - uptime_ms % LED_FRAME_MS;
-		if (frame_wait < wait_ms) {
-			wait_ms = frame_wait;
-		}
-	}
 	/* Recheck irreversible shutdown and cancelled button selections before the
 	 * driver call. Hardware remains worker-only and outside the facts lock. */
 	key = k_spin_lock(&led_lock);
@@ -618,9 +610,40 @@ static uint32_t led_worker_step(void)
 	cancelled |= chosen.button_generation
 		&& (!engine.button_hold_active || chosen.button_generation != engine.button_generation
 			|| chosen.identity != engine.button_hold_identity);
+#if CONFIG_NINI_LED_DAILY
+	struct led_selection link_sel = engine.link_winner;
+#endif
 	k_spin_unlock(&led_lock, key);
 	if (shutdown || cancelled) {
 		return 0;
+	}
+#if CONFIG_NINI_LED_DAILY
+	/* 链路轨（P2c）：主赢家背景层时铺蓝心跳（origin 0 墙钟栅格），与状态轨一次双写。 */
+	bool link_on = link_sel.semantic != LED_NONE && color_override < 0;
+	const struct led_behavior *link_behavior = NULL;
+	struct led_envelope link_env = {.next_ms = UINT32_MAX};
+	if (link_on) {
+		link_behavior = led_behavior_get(link_sel.semantic);
+		if (!link_behavior) {
+			link_on = false;
+		} else {
+			link_env = led_timeline_behavior(link_behavior, now_ms, hardware.gpio, false);
+			if (link_env.next_ms < wait_ms) {
+				wait_ms = link_env.next_ms;
+			}
+		}
+	}
+	bool fading = envelope.fading || (link_on && link_env.fading);
+#else
+	bool fading = envelope.fading;
+#endif
+	if (fading) {
+		/* Producer wakes must not shift the next absolute frame-grid deadline;
+		 * pixel BREATHE carry is spent once per successful visible slot. */
+		uint32_t frame_wait = LED_FRAME_MS - uptime_ms % LED_FRAME_MS;
+		if (frame_wait < wait_ms) {
+			wait_ms = frame_wait;
+		}
 	}
 	struct led_fade_sample fade;
 	const struct led_fade_sample *fade_sample = NULL;
@@ -632,9 +655,25 @@ static uint32_t led_worker_step(void)
 		fade.slot = (uint32_t)(uptime_ms / LED_FRAME_MS);
 		fade_sample = &fade;
 	}
+#if CONFIG_NINI_LED_DAILY
+	bool success;
+	bool black;
+	if (link_on) {
+		success = led_hw_write_dual(
+			role, level, envelope.value_pptt,
+			link_behavior->role, link_behavior->level, link_env.value_pptt
+		);
+		black = envelope.value_pptt == 0 && link_env.value_pptt == 0;
+	} else {
+		success = led_hw_write(role, level, envelope.value_pptt, color_override, fade_sample);
+		black = envelope.value_pptt == 0;
+	}
+#else
 	bool success = led_hw_write(role, level, envelope.value_pptt, color_override, fade_sample);
+	bool black = envelope.value_pptt == 0;
+#endif
 	key = k_spin_lock(&led_lock);
-	led_engine_black(&engine, local_ms(), envelope.value_pptt == 0, success);
+	led_engine_black(&engine, local_ms(), black, success);
 	k_spin_unlock(&led_lock, key);
 	/* At most two bounded retries per unchanged failed frame. New semantic
 	 * identity resets budget; a static broken driver never spins forever. */

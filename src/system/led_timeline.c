@@ -51,6 +51,15 @@ static const struct segment nini_success[] = {
 	{150, SEGMENT_ON}, {150, SEGMENT_OFF}, {150, SEGMENT_ON}, {150, SEGMENT_OFF}
 };
 static const struct segment nini_progress[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}};
+/* 链路轨（P2c）：蓝心跳与 WORK 同 20s 栅格但错峰——单拍 @10s；未配对/断链双拍 @10s+@13s
+ * （两拍间 0.6s 暗 =「定-定」双击感，逐值复刻旧分支）。 */
+static const struct segment nini_link_live[] = {
+	{10000, SEGMENT_OFF}, {1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {7600, SEGMENT_OFF}
+};
+static const struct segment nini_link_wait[] = {
+	{10000, SEGMENT_OFF}, {1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {600, SEGMENT_OFF},
+	{1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {4600, SEGMENT_OFF}
+};
 #endif
 static const struct timeline timelines[] = {
 	[LED_STYLE_SHORT] = {short_ack, 800, 2, false},
@@ -75,6 +84,8 @@ static const struct timeline timelines[] = {
 	[LED_STYLE_NINI_OTA] = {nini_ota, 1200, 2, false},
 	[LED_STYLE_NINI_SUCCESS] = {nini_success, 1200, 8, false},
 	[LED_STYLE_NINI_PROGRESS] = {nini_progress, 1200, 2, false},
+	[LED_STYLE_NINI_LINK_LIVE] = {nini_link_live, 20000, 4, false},
+	[LED_STYLE_NINI_LINK_WAIT] = {nini_link_wait, 20000, 7, false},
 #endif
 };
 _Static_assert(sizeof(timelines) / sizeof(timelines[0]) == LED_STYLE_COUNT, "LED style missing timeline");

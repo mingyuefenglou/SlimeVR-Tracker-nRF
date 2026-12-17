@@ -8,6 +8,9 @@
 static uint32_t host_now_ms;
 static struct led_hardware_info host_hardware;
 static bool host_write_failure, host_network_available;
+#if CONFIG_NINI_LED_DAILY
+static bool host_dual;
+#endif
 static uint32_t host_network_raw, host_writes, host_offs;
 static enum led_role host_role;
 static uint16_t host_level, host_value;
@@ -36,6 +39,9 @@ bool led_hw_write(
 )
 {
 	++host_writes;
+#if CONFIG_NINI_LED_DAILY
+	host_dual=false;
+#endif
 	(void)fade;
 	host_role=role; host_level=level; host_color=color;
 	if (host_write_failure) { host_hardware.last_error=-5; return false; }
@@ -83,6 +89,22 @@ bool led_hw_nini_set_map(const uint8_t colors[3])
 	return true;
 }
 void led_hw_nini_get_map(uint8_t colors[3]) { memcpy(colors, host_nini_map, 3); }
+/* nini 双轨写桩（P2c）：记录两轨参数，host_dual 标记最近一次写是否为双写 */
+static enum led_role host_role_a = LED_ROLE_NEUTRAL, host_role_b = LED_ROLE_NEUTRAL;
+static uint16_t host_level_a, host_level_b, host_value_a, host_value_b;
+bool led_hw_write_dual(
+	enum led_role role_a, uint16_t level_a, uint16_t value_a,
+	enum led_role role_b, uint16_t level_b, uint16_t value_b)
+{
+	++host_writes;
+	host_dual = true;
+	host_role_a = role_a; host_level_a = level_a; host_value_a = value_a;
+	host_role_b = role_b; host_level_b = level_b; host_value_b = value_b;
+	if (host_write_failure) { host_hardware.last_error = -5; return false; }
+	host_hardware.powered = (value_a || value_b) != 0;
+	host_hardware.last_error = 0;
+	return true;
+}
 #endif
 static inline void host_reset(enum led_capability capability)
 {
@@ -99,6 +121,8 @@ static inline void host_reset(enum led_capability capability)
 	host_nini_dim=10000; host_nini_global=10000;
 	host_nini_map[0]=1; host_nini_map[1]=2; host_nini_map[2]=3;
 	host_retained_storage=(struct retained_data){.led_bright=25, .led_bind={0, 1, 2}};
+	host_dual=false; host_role_a=host_role_b=LED_ROLE_NEUTRAL;
+	host_level_a=host_level_b=host_value_a=host_value_b=0;
 #endif
 }
 static inline uint32_t host_step(uint32_t now_ms) { host_now_ms=now_ms; return led_worker_step(); }

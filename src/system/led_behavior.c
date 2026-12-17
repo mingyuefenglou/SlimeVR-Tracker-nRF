@@ -40,6 +40,8 @@ enum behavior_id {
 	BEHAVIOR_NINI_SUCCESS,
 	BEHAVIOR_NINI_STARTUP,
 	BEHAVIOR_NINI_PROGRESS,
+	BEHAVIOR_NINI_LINK_LIVE,
+	BEHAVIOR_NINI_LINK_WAIT,
 #endif
 	BEHAVIOR_COUNT
 };
@@ -154,8 +156,8 @@ static const struct led_behavior behaviors[] = {
 		.style = LED_STYLE_NINI_WORK, .role = LED_ROLE_POSITIVE, .level = 5000,
 		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
 	},
-	[BEHAVIOR_NINI_CHARGING] = { /* 充电红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 40% 刻度（默认下 10% 占空） */
-		.style = LED_STYLE_NINI_CHARGE_CYCLE, .role = LED_ROLE_NEGATIVE, .level = 4000,
+	[BEHAVIOR_NINI_CHARGING] = { /* 充电红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 60% 刻度（默认下 15% 占空） */
+		.style = LED_STYLE_NINI_CHARGE_CYCLE, .role = LED_ROLE_NEGATIVE, .level = 6000,
 		.extent = LED_LOOP, .duration_ms = 5000, .priority = LED_PRIORITY_BACKGROUND
 	},
 	[BEHAVIOR_NINI_CHARGED] = { /* 充满绿 同款 5s 循环，峰 100% 刻度（默认下 25% 占空） */
@@ -189,6 +191,14 @@ static const struct led_behavior behaviors[] = {
 	[BEHAVIOR_NINI_PROGRESS] = { /* OTA 屏蔽提示：绿 600+600ms 三角一次 峰 7000 */
 		.style = LED_STYLE_NINI_PROGRESS, .role = LED_ROLE_POSITIVE, .level = 7000,
 		.extent = LED_FINITE, .duration_ms = 1200, .ttl_ms = 3000, .priority = LED_PRIORITY_EVENT
+	},
+	[BEHAVIOR_NINI_LINK_LIVE] = { /* 链路已连：蓝单拍 @10s（20s 栅格，峰 5000） */
+		.style = LED_STYLE_NINI_LINK_LIVE, .role = LED_ROLE_LINK, .level = 5000,
+		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
+	},
+	[BEHAVIOR_NINI_LINK_WAIT] = { /* 未配对/断链：蓝双拍 @10s+@13s（峰 5000） */
+		.style = LED_STYLE_NINI_LINK_WAIT, .role = LED_ROLE_LINK, .level = 5000,
+		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
 	},
 #endif
 };
@@ -254,6 +264,8 @@ static const uint8_t semantic_behaviors[] = {
 #if CONFIG_NINI_LED_DAILY
 	BEHAVIOR_NINI_WORK,     /* LED_NINI_WORK */
 	BEHAVIOR_NINI_PROGRESS, /* LED_NINI_PROGRESS */
+	BEHAVIOR_NINI_LINK_LIVE, /* LED_NINI_LINK_LIVE */
+	BEHAVIOR_NINI_LINK_WAIT, /* LED_NINI_LINK_WAIT */
 #endif
 };
 _Static_assert(sizeof(behaviors) / sizeof(behaviors[0]) == BEHAVIOR_COUNT, "LED behavior missing descriptor");
@@ -278,7 +290,7 @@ const char *led_behavior_name(enum led_semantic semantic)
 		"sensor_missing", "sensor_fault", "blocking_fault", "safety_fault", "identify", "exit_pending",
 		"button_hold", "manual_exit", "startup"
 #if CONFIG_NINI_LED_DAILY
-		, "nini_work", "nini_progress"
+		, "nini_work", "nini_progress", "nini_link_live", "nini_link_wait"
 #endif
 	};
 	_Static_assert(sizeof(names) / sizeof(names[0]) == LED_SEMANTIC_COUNT, "LED semantic missing debug name");
@@ -290,7 +302,8 @@ const char *led_style_name(enum led_style style)
 		"short", "success", "double", "link", "ready", "solid", "move", "breathe", "low", "warning", "exit",
 		"manual_exit", "button_hold", "startup"
 #if CONFIG_NINI_LED_DAILY
-		, "nini_work", "nini_charge_cycle", "nini_low", "nini_fault", "nini_ota", "nini_success", "nini_progress"
+		, "nini_work", "nini_charge_cycle", "nini_low", "nini_fault", "nini_ota", "nini_success", "nini_progress",
+		"nini_link_live", "nini_link_wait"
 #endif
 	};
 	_Static_assert(sizeof(names) / sizeof(names[0]) == LED_STYLE_COUNT, "LED style missing debug name");

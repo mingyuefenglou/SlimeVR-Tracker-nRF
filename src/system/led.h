@@ -57,8 +57,10 @@ enum led_semantic {
 	LED_MANUAL_EXIT,
 	LED_STARTUP,
 #if CONFIG_NINI_LED_DAILY
-	LED_NINI_WORK,     /* nini 工作绿起伏（状态轨背景，20s 墙钟栅格 @0s） */
-	LED_NINI_PROGRESS, /* nini OTA 屏蔽提示：绿三角一次（P2d 由 system.c 发布） */
+	LED_NINI_WORK,      /* nini 工作绿起伏（状态轨背景，20s 墙钟栅格 @0s） */
+	LED_NINI_PROGRESS,  /* nini OTA 屏蔽提示：绿三角一次（P2d 由 system.c 发布） */
+	LED_NINI_LINK_LIVE, /* nini 链路已连：蓝单拍心跳 @10s（链路轨） */
+	LED_NINI_LINK_WAIT, /* nini 未配对/断链：蓝双拍 @10s+@13s（链路轨） */
 #endif
 	LED_SEMANTIC_COUNT
 };

@@ -46,6 +46,8 @@ enum led_style {
 	LED_STYLE_NINI_OTA,      /* 三角 600+600ms 连续，1.2s 周期 */
 	LED_STYLE_NINI_SUCCESS,  /* 150ms 亮/灭 ×4 */
 	LED_STYLE_NINI_PROGRESS, /* 三角 600+600ms 一次 */
+	LED_STYLE_NINI_LINK_LIVE, /* 蓝单拍 @10s：三角 1200+1200ms，20s 栅格 */
+	LED_STYLE_NINI_LINK_WAIT, /* 蓝双拍 @10s+@13s：两只三角，20s 栅格 */
 #endif
 	LED_STYLE_COUNT
 };
@@ -193,6 +195,11 @@ void led_hw_nini_set_global_limit(uint16_t pptt);
 void led_hw_nini_set_dim(uint16_t pptt);
 bool led_hw_nini_set_map(const uint8_t colors[3]); /* DT 域：1/2/3 的排列 */
 void led_hw_nini_get_map(uint8_t colors[3]);
+/* nini 双轨写（P2c）：状态轨 + 链路轨一次写两通道（仅三通道 PWM 板；否则回退单写主轨）。 */
+bool led_hw_write_dual(
+	enum led_role role_a, uint16_t level_a, uint16_t value_a,
+	enum led_role role_b, uint16_t level_b, uint16_t value_b
+);
 #endif
 
 #ifdef CONFIG_LED_DEBUG

@@ -1016,6 +1016,10 @@ static void test_nini_runtime_factors(void)
 	/* 映射交换后 FULL 仍三通道同写（不走路由） */
 	assert(led_hw_write(LED_ROLE_FULL, LED_LEVEL_NOTICE, 10000, -1, NULL));
 	assert(output[0] == 1000000 && output[1] == 1000000 && output[2] == 1000000);
+	/* 双轨写（P2c）：POSITIVE(绿)+LINK(蓝) 一次写两通道（level 5000 → 各 50% 占空）；
+	 * 交换映射下路由跟随：绿→1、蓝→0 */
+	assert(led_hw_write_dual(LED_ROLE_POSITIVE, 5000, 10000, LED_ROLE_LINK, 5000, 10000));
+	assert(output[0] == 500000 && output[1] == 500000 && !output[2]);
 	assert(led_hw_color_supported(LED_PHYSICAL_RED));
 	assert(led_hw_color_supported(LED_PHYSICAL_GREEN));
 	assert(led_hw_color_supported(LED_PHYSICAL_BLUE));
@@ -1023,6 +1027,9 @@ static void test_nini_runtime_factors(void)
 	/* 恢复恒等映射：红回通道 0；led_hw_init 重新以 DT 默认初始化 */
 	static const uint8_t identity[3] = {1, 2, 3};
 	assert(led_hw_nini_set_map(identity));
+	/* 恒等映射下的双轨写：绿→1、蓝→2，红不亮 */
+	assert(led_hw_write_dual(LED_ROLE_POSITIVE, 5000, 10000, LED_ROLE_LINK, 5000, 10000));
+	assert(!output[0] && output[1] == 500000 && output[2] == 500000);
 	assert(led_hw_write(LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, 10000, -1, NULL));
 	assert(output[0] == 1000000 && !output[1] && !output[2]);
 	led_hw_off();

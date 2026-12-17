@@ -17,16 +17,16 @@ static void test_background_mapping(void)
 	assert(engine.winner.priority == LED_PRIORITY_BACKGROUND);
 	assert(engine.winner.origin_ms == 0);
 
-	/* 充电 → 红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 40% 刻度（level 4000） */
+	/* 充电 → 红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 60% 刻度（level 6000 → 默认下 15% 占空） */
 	led_power_publish(LED_POWER_CHARGING, false);
 	host_step(5100);
 	assert(engine.winner.semantic == LED_CHARGING);
 	const struct led_behavior *behavior = led_behavior_get(LED_CHARGING);
 	assert(behavior->style == LED_STYLE_NINI_CHARGE_CYCLE && behavior->role == LED_ROLE_NEGATIVE);
-	assert(behavior->level == 4000);
-	assert(host_value == 0 && host_role == LED_ROLE_NEGATIVE && host_level == 4000);
+	assert(behavior->level == 6000);
+	assert(host_value == 0 && host_role == LED_ROLE_NEGATIVE && host_level == 6000);
 	host_step(6900); /* elapsed 1800：峰值 */
-	assert(host_value == 10000 && host_level == 4000);
+	assert(host_value == 10000 && host_level == 6000);
 
 	/* 充满 → 绿 同款 5s 循环，峰 100% 刻度（level 10000） */
 	led_power_publish(LED_POWER_CHARGED, false);
@@ -181,6 +181,114 @@ static void test_timeline_anchors(void)
 	/* 屏蔽提示：绿三角一次 600+600 */
 	assert(led_timeline(LED_STYLE_NINI_PROGRESS, 600, false, false).value_pptt == 10000);
 	assert(led_timeline(LED_STYLE_NINI_PROGRESS, 1200, false, false).value_pptt == 0);
+
+	/* 链路轨：单拍 @10s（蓝 1200+1200 三角，与 WORK 同 20s 栅格错峰） */
+	assert(led_timeline(LED_STYLE_NINI_LINK_LIVE, 10000, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_LINK_LIVE, 10600, false, false).value_pptt == 5000);
+	assert(led_timeline(LED_STYLE_NINI_LINK_LIVE, 11200, false, false).value_pptt == 10000);
+	assert(led_timeline(LED_STYLE_NINI_LINK_LIVE, 12400, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_LINK_LIVE, 20000 + 11200, false, false).value_pptt == 10000); /* 20s 栅格循环 */
+	/* 双拍 @10s+@13s（中隔 600ms 暗） */
+	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 10600, false, false).value_pptt == 5000);
+	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 12400, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 13600, false, false).value_pptt == 5000);
+	assert(led_timeline(LED_STYLE_NINI_LINK_WAIT, 15400, false, false).value_pptt == 0);
+}
+
+/* 链路轨（P2c）：双写/压制矩阵/栅格相位 */
+static void publish_link_facts(bool paired, bool healthy, bool radio_required)
+{
+	struct led_connection_facts facts = {
+		.healthy = healthy,
+		.output_ready = true,
+		.radio_required = radio_required,
+		.paired = paired,
+		.pairing = false,
+	};
+	led_connection_publish(&facts);
+}
+
+static void test_link_track(void)
+{
+	host_reset(LED_CAP_TRI_DISCRETE);
+	host_step(5000);
+	assert(engine.winner.semantic == LED_NINI_WORK);
+	assert(engine.link_winner.semantic == LED_NONE && !host_dual); /* 无射频需求：单写 */
+
+	/* 配对+健康+射频需求 → WORK（状态轨）+ LINK_LIVE（链路轨）双写 */
+	publish_link_facts(true, true, true);
+	host_step(11000); /* 墙钟相位 11000：WORK 灭段；LINK_LIVE 升段中（1000/1200） */
+	assert(engine.winner.semantic == LED_NINI_WORK);
+	assert(engine.link_winner.semantic == LED_NINI_LINK_LIVE);
+	assert(host_dual);
+	assert(host_role_a == LED_ROLE_POSITIVE && host_level_a == 5000 && host_value_a == 0);
+	assert(host_role_b == LED_ROLE_LINK && host_level_b == 5000);
+	assert(host_value_b == 10000 * 1000 / 1200);
+	host_step(11200); /* 蓝拍峰 */
+	assert(host_value_a == 0 && host_value_b == 10000);
+	host_step(12400); /* 拍末回 0 */
+	assert(host_value_b == 0);
+
+	/* 未配对 → 双拍 WAIT */
+	publish_link_facts(false, true, true);
+	host_step(12500);
+	assert(engine.link_winner.semantic == LED_NINI_LINK_WAIT);
+	assert(host_dual && host_role_b == LED_ROLE_LINK && host_level_b == 5000);
+	/* 已配对但不健康（断链）→ 也是双拍 WAIT */
+	publish_link_facts(true, false, true);
+	host_step(12600);
+	assert(engine.link_winner.semantic == LED_NINI_LINK_WAIT);
+	/* 无射频需求 → 无链路轨，单写 */
+	publish_link_facts(true, true, false);
+	host_step(12700);
+	assert(engine.link_winner.semantic == LED_NONE && !host_dual);
+
+	/* 事件（SUCCESS 全彩闪）压制链路轨 */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	publish_link_facts(true, true, true);
+	host_step(5000);
+	assert(host_dual); /* 先用双写确认铺垫 */
+	assert(led_request_event(LED_OWNER_SYSTEM, 1, 1, LED_SUCCESS) == LED_ADMITTED);
+	host_step(5050);
+	assert(engine.winner.semantic == LED_SUCCESS && !host_dual);
+	host_step(5650);
+	assert(host_value == 10000 && host_role == LED_ROLE_FULL && !host_dual);
+	host_step(7000); /* 事件完结回双写 */
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+
+	/* 故障压制链路轨 */
+	led_fault_publish(LED_OWNER_SENSOR, LED_FAULT_SENSOR, 0);
+	host_step(7100);
+	assert(engine.winner.semantic == LED_SENSOR_FAULT && !host_dual);
+	led_fault_publish(LED_OWNER_SENSOR, LED_FAULT_NONE, 0);
+	host_step(7200);
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+
+	/* OTA（TASK）压制链路轨 */
+	led_operation_publish(LED_OWNER_SENSOR, true, false);
+	host_step(7300);
+	assert(engine.winner.semantic == LED_OTA_ACTIVE && !host_dual);
+	led_operation_publish(LED_OWNER_SENSOR, false, false);
+	host_step(7400);
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+
+	/* STARTUP 压制链路轨，1.2s 后恢复双写 */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	publish_link_facts(true, true, true);
+	led_startup();
+	host_step(50);
+	assert(engine.winner.semantic == LED_STARTUP && !host_dual);
+	host_step(1300);
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+
+	/* 充电（BACKGROUND）与链路轨并发：红 5s 循环 + 蓝心跳 */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	publish_link_facts(true, true, true);
+	led_power_publish(LED_POWER_CHARGING, false);
+	host_step(1000);
+	assert(engine.winner.semantic == LED_CHARGING);
+	assert(host_dual && host_role_a == LED_ROLE_NEGATIVE && host_level_a == 6000);
+	assert(host_role_b == LED_ROLE_LINK && host_level_b == 5000);
 }
 
 /* 运行期因子：静止降亮（OTA 豁免）/等待上限/亮度与映射 API */
@@ -233,6 +341,7 @@ int main(void)
 	test_background_mapping();
 	test_reshaped_semantics();
 	test_nini_events();
+	test_link_track();
 	test_timeline_anchors();
 	test_runtime_factors();
 	puts("nini daily LED: background mapping/wall grid/reshaped semantics/timeline/runtime factors passed");

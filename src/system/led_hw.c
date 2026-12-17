@@ -571,6 +571,18 @@ bool led_hw_write(
 	publish_hardware();
 	return true; /* Local completion, not a visual-output claim. */
 }
+#if CONFIG_NINI_LED_DAILY
+bool led_hw_write_dual(
+	enum led_role role_a, uint16_t level_a, uint16_t value_a,
+	enum led_role role_b, uint16_t level_b, uint16_t value_b
+)
+{
+	(void)role_b;
+	(void)level_b;
+	(void)value_b;
+	return led_hw_write(role_a, level_a, value_a, -1, NULL);
+}
+#endif
 #else
 bool led_hw_write(
 	enum led_role role, uint16_t level_pptt, uint16_t value_pptt, int color_override,
@@ -690,4 +702,89 @@ bool led_hw_write(
 	publish_hardware();
 	return error == 0;
 }
+#if CONFIG_NINI_LED_DAILY
+/* nini 双轨写（P2c）：状态轨 + 链路轨一次写两通道（两轨各带 level/value）。
+ * 仅三通道 PWM 板有完整实现；其它板型回退单写主轨。
+ * 复用单写的 color_direction/权重/总量限幅/亮度链（两轨加权求和共享 HW_TOTAL_LIMIT 归一化），
+ * 每轨各算 brightness_q32（含静止降亮 dim），同通道相加后钳 ≤ period，一次 output_frame 去重。 */
+bool led_hw_write_dual(
+	enum led_role role_a, uint16_t level_a, uint16_t value_a,
+	enum led_role role_b, uint16_t level_b, uint16_t value_b
+)
+{
+#if HW_PWM && HW_CHANNELS == 3
+	if (!initialized) {
+		publish_hardware();
+		return false;
+	}
+	if ((unsigned)role_a >= LED_ROLE_COUNT || (unsigned)role_b >= LED_ROLE_COUNT
+		|| level_a > 10000 || value_a > 10000 || level_b > 10000 || value_b > 10000) {
+		hardware.last_error = -EINVAL;
+		publish_hardware();
+		return false;
+	}
+	bool act_a = level_a && value_a;
+	bool act_b = level_b && value_b;
+	if (!NINI_GLOBAL_LIMIT || (!act_a && !act_b)) {
+		if (hardware.powered || !frame_valid) {
+			led_hw_off();
+		}
+		publish_hardware();
+		return hardware.last_error == 0;
+	}
+	hardware.last_error = 0;
+	if (!power_on()) {
+		int cause = hardware.last_error;
+		led_hw_off();
+		hardware.last_error = cause;
+		publish_hardware();
+		return false;
+	}
+	uint16_t direction_a[3] = {0};
+	uint16_t direction_b[3] = {0};
+	color_direction(role_a, -1, direction_a);
+	color_direction(role_b, -1, direction_b);
+	uint32_t weighted_a[3] = {0};
+	uint32_t weighted_b[3] = {0};
+	uint64_t sum = 0;
+	for (size_t index = 0; index < HW_CHANNELS; index++) {
+		weighted_a[index] = (uint32_t)direction_a[index] * channel_weights[index];
+		weighted_b[index] = (uint32_t)direction_b[index] * channel_weights[index];
+		sum += weighted_a[index] + weighted_b[index];
+	}
+	bool over = sum > HW_TOTAL_LIMIT * 10000U;
+	uint32_t q24_a[3] = {0};
+	uint32_t q24_b[3] = {0};
+	for (size_t index = 0; index < HW_CHANNELS; index++) {
+		q24_a[index] = over
+			? (uint64_t)weighted_a[index] * HW_TOTAL_LIMIT * LED_DIRECTION_ONE / (sum * 10000U)
+			: (uint64_t)weighted_a[index] * LED_DIRECTION_ONE / 100000000U;
+		q24_b[index] = over
+			? (uint64_t)weighted_b[index] * HW_TOTAL_LIMIT * LED_DIRECTION_ONE / (sum * 10000U)
+			: (uint64_t)weighted_b[index] * LED_DIRECTION_ONE / 100000000U;
+	}
+	uint64_t bright_a = led_brightness_q32(NINI_GLOBAL_LIMIT, HW_BOARD_LIMIT, level_a, value_a);
+	uint64_t bright_b = led_brightness_q32(NINI_GLOBAL_LIMIT, HW_BOARD_LIMIT, level_b, value_b);
+	if (nini_dim_pptt < 10000) {
+		bright_a = bright_a * nini_dim_pptt / 10000;
+		bright_b = bright_b * nini_dim_pptt / 10000;
+	}
+	uint32_t frame[3] = {0};
+	for (size_t index = 0; index < HW_CHANNELS; index++) {
+		uint64_t duty_q32 = (bright_a * q24_a[index] + bright_b * q24_b[index]) >> 24;
+		uint64_t duty = (uint64_t)channels[index].period * duty_q32 >> 32;
+		frame[index] = duty > channels[index].period ? channels[index].period : (uint32_t)duty;
+	}
+	int error = output_frame(frame, false);
+	hardware.last_error = error;
+	publish_hardware();
+	return error == 0;
+#else
+	(void)role_b;
+	(void)level_b;
+	(void)value_b;
+	return led_hw_write(role_a, level_a, value_a, -1, NULL);
+#endif
+}
+#endif
 #endif

@@ -77,6 +77,9 @@ struct led_engine {
 	bool nini_low; /* 低电事实（替代上游 LOW 窗口；e->low 在 NINI 下永不置位） */
 #endif
 	struct led_selection winner;
+#if CONFIG_NINI_LED_DAILY
+	struct led_selection link_winner; /* 链路轨（P2c）：主赢家 BACKGROUND 时铺蓝心跳 */
+#endif
 #ifdef CONFIG_LED_DEBUG
 	struct led_selection real_winner;
 	struct led_preview_record preview;
