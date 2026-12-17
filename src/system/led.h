@@ -170,8 +170,6 @@ void led_nini_set_brightness(uint8_t pct);
 uint8_t led_nini_get_brightness(void);
 bool led_nini_set_map(const uint8_t bind[3]);
 void led_nini_get_map(uint8_t bind[3]);
-/* 充满静默开关：true=「插线+充满+无串口」静默，状态轨充满绿灯熄灭。 */
-void led_nini_power_quiet(bool quiet);
 #endif
 
 #endif

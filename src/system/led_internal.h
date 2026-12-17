@@ -40,7 +40,7 @@ enum led_style {
 	LED_STYLE_STARTUP,
 #if CONFIG_NINI_LED_DAILY
 	LED_STYLE_NINI_WORK,     /* 三角 1200+1200ms @20s 栅格起点 */
-	LED_STYLE_NINI_CHARGING, /* 非零基线微呼吸（特判，非段表） */
+	LED_STYLE_NINI_CHARGE_CYCLE, /* 充电/充满共用 5s 循环：1.8s 升 / 2.4s 降 / 0.8s 灭 */
 	LED_STYLE_NINI_LOW,      /* 三角 750+750ms，灭至 6s */
 	LED_STYLE_NINI_FAULT,    /* 三角 600+600ms，灭至 5s */
 	LED_STYLE_NINI_OTA,      /* 三角 600+600ms 连续，1.2s 周期 */

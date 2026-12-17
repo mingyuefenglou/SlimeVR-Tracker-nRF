@@ -74,8 +74,7 @@ struct led_engine {
 	uint32_t visible_identity;
 	uint32_t visible_origin_ms;
 #if CONFIG_NINI_LED_DAILY
-	bool nini_low;   /* 低电事实（替代上游 LOW 窗口；e->low 在 NINI 下永不置位） */
-	bool nini_quiet; /* 充满静默（power.c 计时喂入；状态轨充满熄灭） */
+	bool nini_low; /* 低电事实（替代上游 LOW 窗口；e->low 在 NINI 下永不置位） */
 #endif
 	struct led_selection winner;
 #ifdef CONFIG_LED_DEBUG

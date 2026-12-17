@@ -17,34 +17,31 @@ static void test_background_mapping(void)
 	assert(engine.winner.priority == LED_PRIORITY_BACKGROUND);
 	assert(engine.winner.origin_ms == 0);
 
-	/* 充电 → 红呼吸（NEGATIVE，基线顺时针 600..3200） */
+	/* 充电 → 红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 40% 刻度（level 4000） */
 	led_power_publish(LED_POWER_CHARGING, false);
 	host_step(5100);
 	assert(engine.winner.semantic == LED_CHARGING);
 	const struct led_behavior *behavior = led_behavior_get(LED_CHARGING);
-	assert(behavior->style == LED_STYLE_NINI_CHARGING && behavior->role == LED_ROLE_NEGATIVE);
-	assert(host_value == 600 && host_role == LED_ROLE_NEGATIVE);
+	assert(behavior->style == LED_STYLE_NINI_CHARGE_CYCLE && behavior->role == LED_ROLE_NEGATIVE);
+	assert(behavior->level == 4000);
+	assert(host_value == 0 && host_role == LED_ROLE_NEGATIVE && host_level == 4000);
+	host_step(6900); /* elapsed 1800：峰值 */
+	assert(host_value == 10000 && host_level == 4000);
 
-	/* 充满 → 绿 40% 常亮（SOLID + POSITIVE + level 4000） */
+	/* 充满 → 绿 同款 5s 循环，峰 100% 刻度（level 10000） */
 	led_power_publish(LED_POWER_CHARGED, false);
-	host_step(5200);
+	host_step(7000);
 	assert(engine.winner.semantic == LED_CHARGED);
-	assert(host_role == LED_ROLE_POSITIVE && host_level == 4000 && host_value == 10000);
-
-	/* 充满 + 静默 → 状态轨熄灭（全黑） */
-	led_nini_power_quiet(true);
-	host_step(5300);
-	assert(engine.winner.semantic == LED_NONE && host_value == 0);
-
-	/* 静默只压 CHARGED：静默中回到充电 → 红呼吸照常 */
-	led_power_publish(LED_POWER_CHARGING, false);
-	host_step(5400);
-	assert(engine.winner.semantic == LED_CHARGING && host_value == 600);
-	led_nini_power_quiet(false);
+	behavior = led_behavior_get(LED_CHARGED);
+	assert(behavior->style == LED_STYLE_NINI_CHARGE_CYCLE && behavior->role == LED_ROLE_POSITIVE);
+	assert(behavior->level == LED_LEVEL_NOTICE);
+	assert(host_value == 0 && host_role == LED_ROLE_POSITIVE && host_level == LED_LEVEL_NOTICE);
+	host_step(8800); /* elapsed 1800：峰值 */
+	assert(host_value == 10000 && host_level == LED_LEVEL_NOTICE);
 
 	/* 低电 → 背景层 LOW_BATTERY（红弱呼吸 6s 峰 800）；e->low 永不置位 */
 	led_power_publish(LED_POWER_BATTERY, true);
-	host_step(5500);
+	host_step(8900);
 	assert(engine.winner.semantic == LED_LOW_BATTERY);
 	assert(!engine.low && !engine.low_active && engine.nini_low);
 	behavior = led_behavior_get(LED_LOW_BATTERY);
@@ -53,17 +50,17 @@ static void test_background_mapping(void)
 
 	/* 低电不压事件（上游 LOW 窗口已废）：SUCCESS 照常受理上屏 */
 	assert(led_request_event(LED_OWNER_SYSTEM, 9, 9, LED_SUCCESS) == LED_ADMITTED);
-	host_step(5600);
+	host_step(8950);
 	assert(engine.winner.semantic == LED_SUCCESS);
 	assert(engine.winner.priority == LED_PRIORITY_EVENT);
-	host_step(6150); /* 600ms 黑间隔窗后：全彩闪第一拍 */
+	host_step(9550); /* 600ms 黑间隔窗后：全彩闪第一拍 */
 	assert(host_value == 10000 && host_role == LED_ROLE_FULL && host_level == LED_LEVEL_NOTICE);
 
 	/* 事件完结回低电；低电恢复回工作起伏，栅格相位不重启（origin 恒 0） */
-	host_step(7400);
+	host_step(10800);
 	assert(engine.winner.semantic == LED_LOW_BATTERY);
 	led_power_publish(LED_POWER_BATTERY, false);
-	host_step(8000);
+	host_step(11000);
 	assert(engine.winner.semantic == LED_NINI_WORK && engine.winner.origin_ms == 0);
 }
 
@@ -146,14 +143,15 @@ static void test_timeline_anchors(void)
 	struct led_envelope envelope = led_timeline(LED_STYLE_NINI_WORK, 5000, false, false);
 	assert(!envelope.fading && envelope.next_ms == 15000);
 
-	/* 充电红呼吸：基线 600，三角摆动 +2600（2s 周期，2026-12-16 调强） */
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 0, false, false).value_pptt == 600);
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 500, false, false).value_pptt == 1900);
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 1000, false, false).value_pptt == 3200);
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 1500, false, false).value_pptt == 1900);
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 1999, false, false).value_pptt == 602);
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 2000, false, false).value_pptt == 600);
-	assert(led_timeline(LED_STYLE_NINI_CHARGING, 500, false, false).fading);
+	/* 充电/充满 5s 循环：1.8s 线性升 / 2.4s 线性降 / 0.8s 灭（2026-12-17 重做） */
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 0, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 900, false, false).value_pptt == 5000);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 1800, false, false).value_pptt == 10000);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 3000, false, false).value_pptt == 5000);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 4200, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 4999, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 5000, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 900, false, false).fading);
 
 	/* 故障红深呼吸：600 升 600 降，灭至 5s */
 	assert(led_timeline(LED_STYLE_NINI_FAULT, 300, false, false).value_pptt == 5000);
@@ -202,7 +200,7 @@ static void test_runtime_factors(void)
 	host_step(1300);
 	assert(host_nini_dim == 10000);
 
-	/* 静帧（充满常亮）也把 worker 等待压到 ≤500ms，保证降亮进出及时 */
+	/* 等待上限：任意状态 worker 返回 ≤500ms（降亮进出及时） */
 	led_power_publish(LED_POWER_CHARGED, false);
 	uint32_t wait = host_step(2000);
 	assert(wait <= 500);

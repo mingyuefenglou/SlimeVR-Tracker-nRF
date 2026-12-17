@@ -606,16 +606,13 @@ static struct led_selection foreground(struct led_engine *e, uint32_t now_ms)
 #if CONFIG_NINI_LED_DAILY
 /* nini 状态轨背景（替换上游 background）：充电/充满/低电/工作绿起伏。
  * 链路状态（配对/搜台/心跳）不在此产出——P2c 的链路轨并发负责。
- * 低电移到背景层（旧版「低电=最低优先槽」语义）；充满+静默 → 状态轨熄灭。 */
+ * 低电移到背景层（旧版「低电=最低优先槽」语义）；充满 10 分钟自动关机在 power.c。 */
 static struct led_selection background_nini(const struct led_engine *e)
 {
 	if (e->power != LED_POWER_BATTERY) {
 		enum led_semantic power = e->power == LED_POWER_CHARGING ? LED_CHARGING
 								: e->power == LED_POWER_CHARGED  ? LED_CHARGED
 																 : LED_EXTERNAL_POWER_UNKNOWN;
-		if (e->power == LED_POWER_CHARGED && e->nini_quiet) {
-			return selection(LED_NONE, LED_OWNER_POWER, 0, 0x50000004U, false, false);
-		}
 		return selection(power, LED_OWNER_POWER, 0, 0x50000000U + (uint32_t)power, false, false);
 	}
 	if (e->nini_low) {

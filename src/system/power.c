@@ -1122,6 +1122,27 @@ static void power_thread(void)
 		bool device_plugged = power_battery_device_plugged();
 		bool device_charged = device_plugged && charged;
 
+#if CONFIG_NINI_LED_DAILY
+		/* nini：充满 10 分钟自动关机（2026-12-17 用户拍板，取代「充满静默」）。
+		 * charged 持续才累计（脱离充满/拔线/回充电/无电池在场清零；OTA 豁免）；
+		 * 到点走请求邮箱 sys_request_system_off()——关机路径自带 led_shutdown 灭灯。 */
+		static int64_t nini_charged_since_ms;
+		static bool nini_charged_off_fired;
+		if (device_charged && battery_available
+		    && !(esb_ota_is_active() || connection_get_ota_suppressed())) {
+			if (!nini_charged_since_ms) {
+				nini_charged_since_ms = now_ms;
+			} else if (now_ms - nini_charged_since_ms >= 600000 && !nini_charged_off_fired) {
+				nini_charged_off_fired = true;
+				LOG_WRN("Fully charged for 10 minutes, powering off");
+				(void)sys_request_system_off();
+			}
+		} else {
+			nini_charged_since_ms = 0;
+			nini_charged_off_fired = false;
+		}
+#endif
+
 		if (!power_init)
 		{
 			// log battery state once

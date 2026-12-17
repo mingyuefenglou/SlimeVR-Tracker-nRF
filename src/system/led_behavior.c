@@ -154,13 +154,13 @@ static const struct led_behavior behaviors[] = {
 		.style = LED_STYLE_NINI_WORK, .role = LED_ROLE_POSITIVE, .level = 5000,
 		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
 	},
-	[BEHAVIOR_NINI_CHARGING] = { /* 充电红呼吸：600..3200，2s（2026-12-16 调强） */
-		.style = LED_STYLE_NINI_CHARGING, .role = LED_ROLE_NEGATIVE, .level = LED_LEVEL_NOTICE,
-		.extent = LED_LOOP, .duration_ms = 2000, .priority = LED_PRIORITY_BACKGROUND
+	[BEHAVIOR_NINI_CHARGING] = { /* 充电红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 40% 刻度（默认下 10% 占空） */
+		.style = LED_STYLE_NINI_CHARGE_CYCLE, .role = LED_ROLE_NEGATIVE, .level = 4000,
+		.extent = LED_LOOP, .duration_ms = 5000, .priority = LED_PRIORITY_BACKGROUND
 	},
-	[BEHAVIOR_NINI_CHARGED] = { /* 充满绿 40% 常亮 */
-		.style = LED_STYLE_SOLID, .role = LED_ROLE_POSITIVE, .level = 4000,
-		.extent = LED_HOLD, .priority = LED_PRIORITY_BACKGROUND
+	[BEHAVIOR_NINI_CHARGED] = { /* 充满绿 同款 5s 循环，峰 100% 刻度（默认下 25% 占空） */
+		.style = LED_STYLE_NINI_CHARGE_CYCLE, .role = LED_ROLE_POSITIVE, .level = LED_LEVEL_NOTICE,
+		.extent = LED_LOOP, .duration_ms = 5000, .priority = LED_PRIORITY_BACKGROUND
 	},
 	[BEHAVIOR_NINI_LOW] = { /* 低电红弱呼吸：6s 峰 800，移到背景层（最低优先槽） */
 		.style = LED_STYLE_NINI_LOW, .role = LED_ROLE_NEGATIVE, .level = 800,
@@ -290,7 +290,7 @@ const char *led_style_name(enum led_style style)
 		"short", "success", "double", "link", "ready", "solid", "move", "breathe", "low", "warning", "exit",
 		"manual_exit", "button_hold", "startup"
 #if CONFIG_NINI_LED_DAILY
-		, "nini_work", "nini_charging", "nini_low", "nini_fault", "nini_ota", "nini_success", "nini_progress"
+		, "nini_work", "nini_charge_cycle", "nini_low", "nini_fault", "nini_ota", "nini_success", "nini_progress"
 #endif
 	};
 	_Static_assert(sizeof(names) / sizeof(names[0]) == LED_STYLE_COUNT, "LED style missing debug name");

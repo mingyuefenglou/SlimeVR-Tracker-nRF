@@ -37,10 +37,12 @@ static const struct segment startup[] = {
 };
 #if CONFIG_NINI_LED_DAILY
 /* nini 日常族形状（逐值复刻旧分支 breath_shape=线性三角；峰值由行为 level 承载）：
- * 工作绿起伏 @0s（1200 升+1200 降，灭至 20s）/ 低电红（750+750，灭至 6s）/
+ * 工作绿起伏 @0s（1200 升+1200 降，灭至 20s）/ 充电与充满共用 5s 循环（1.8s 升+
+ * 2.4s 降+0.8s 灭，2026-12-17 用户定）/ 低电红（750+750，灭至 6s）/
  * 故障红深呼吸（600+600，灭至 5s）/ OTA 蓝快呼吸（600+600 连续）/
  * 完成全彩闪（150/150×4）/ OTA 屏蔽提示绿三角（600+600 一次）。 */
 static const struct segment nini_work[] = {{1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {17600, SEGMENT_OFF}};
+static const struct segment nini_charge_cycle[] = {{1800, SEGMENT_LINEAR_UP}, {2400, SEGMENT_LINEAR_DOWN}, {800, SEGMENT_OFF}};
 static const struct segment nini_low[] = {{750, SEGMENT_LINEAR_UP}, {750, SEGMENT_LINEAR_DOWN}, {4500, SEGMENT_OFF}};
 static const struct segment nini_fault[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}, {3800, SEGMENT_OFF}};
 static const struct segment nini_ota[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}};
@@ -67,7 +69,7 @@ static const struct timeline timelines[] = {
 	[LED_STYLE_STARTUP] = {startup, LED_STARTUP_VISUAL_MS, 6, false},
 #if CONFIG_NINI_LED_DAILY
 	[LED_STYLE_NINI_WORK] = {nini_work, 20000, 3, false},
-	/* NINI_CHARGING 走特判（非零基线微呼吸），无段表 */
+	[LED_STYLE_NINI_CHARGE_CYCLE] = {nini_charge_cycle, 5000, 3, false},
 	[LED_STYLE_NINI_LOW] = {nini_low, 6000, 3, false},
 	[LED_STYLE_NINI_FAULT] = {nini_fault, 5000, 3, false},
 	[LED_STYLE_NINI_OTA] = {nini_ota, 1200, 2, false},
@@ -126,19 +128,6 @@ struct led_envelope led_timeline(enum led_style style, uint32_t elapsed_ms, bool
 		out.next_ms = phase < 500 ? 500 - phase : 1000 - phase;
 		return out;
 	}
-#if CONFIG_NINI_LED_DAILY
-	if (style == LED_STYLE_NINI_CHARGING) {
-		/* 充电红呼吸（2026-12-16 上板反馈调强：原 1200±250/3s 太弱看不出）：
-		 * 基线 600、三角摆动 0..2600（1000 升 1000 降）、周期 2000ms → 600..3200
-		 * （ledbright 25% 下占空 1.5%..8%，明显但克制）。段表表达不了基线偏移 → 特判。 */
-		uint32_t phase = elapsed_ms % 2000U;
-		uint32_t wob = phase < 1000U ? phase * 2600U / 1000U : (2000U - phase) * 2600U / 1000U;
-		out.value_pptt = 600 + wob;
-		out.next_ms = LED_FRAME_MS;
-		out.fading = true;
-		return out;
-	}
-#endif
 	const struct timeline *line = &timelines[style];
 	if (line->hold) {
 		out.value_pptt = 10000;
