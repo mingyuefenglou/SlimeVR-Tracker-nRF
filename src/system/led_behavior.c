@@ -43,6 +43,8 @@ enum behavior_id {
 	BEHAVIOR_NINI_LINK_LIVE,
 	BEHAVIOR_NINI_LINK_WAIT,
 	BEHAVIOR_NINI_CAL_PROGRESS,
+	BEHAVIOR_NINI_EXIT,
+	BEHAVIOR_NINI_MANUAL_EXIT,
 #endif
 	BEHAVIOR_COUNT
 };
@@ -153,9 +155,9 @@ static const struct led_behavior behaviors[] = {
 	},
 #if CONFIG_NINI_LED_DAILY
 	/* nini 日常族（形状参数逐值复刻旧分支 nini-5883；峰值由 level 承载） */
-	[BEHAVIOR_NINI_WORK] = { /* 工作绿起伏：20s 栅格 @0s 三角 1200+1200 峰 5000 */
+	[BEHAVIOR_NINI_WORK] = { /* 工作绿：每 3s 硬亮 300ms（网络相位，与 receiver 在岗绿同闪，2026-12-19） */
 		.style = LED_STYLE_NINI_WORK, .role = LED_ROLE_POSITIVE, .level = 5000,
-		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
+		.extent = LED_LOOP, .duration_ms = 3000, .priority = LED_PRIORITY_BACKGROUND
 	},
 	[BEHAVIOR_NINI_CHARGING] = { /* 充电红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 60% 刻度（默认下 15% 占空） */
 		.style = LED_STYLE_NINI_CHARGE_CYCLE, .role = LED_ROLE_NEGATIVE, .level = 6000,
@@ -205,6 +207,15 @@ static const struct led_behavior behaviors[] = {
 		.style = LED_STYLE_SOLID, .role = LED_ROLE_NEGATIVE, .level = LED_LEVEL_NOTICE,
 		.extent = LED_HOLD, .priority = LED_PRIORITY_TASK, .task_rank = 2
 	},
+	[BEHAVIOR_NINI_EXIT] = { /* 2026-12-19：退出灯语全彩渐灭（远程/命令关机）。
+	 * 上游 EXIT/NEUTRAL 在三色离散板回退成红通道（HW_PRIMARY），用户要求全彩。 */
+		.style = LED_STYLE_MANUAL_EXIT, .role = LED_ROLE_FULL, .level = LED_LEVEL_NOTICE,
+		.extent = LED_FINITE, .duration_ms = LED_MANUAL_EXIT_VISUAL_MS, .priority = LED_PRIORITY_TASK
+	},
+	[BEHAVIOR_NINI_MANUAL_EXIT] = { /* 按键关机/重启/DFU 渐灭：全彩 1.5s */
+		.style = LED_STYLE_MANUAL_EXIT, .role = LED_ROLE_FULL, .level = LED_LEVEL_NOTICE,
+		.extent = LED_FINITE, .duration_ms = LED_MANUAL_EXIT_VISUAL_MS, .priority = LED_PRIORITY_TASK
+	},
 #endif
 };
 /* Dense semantic order makes adding any enum without a map entry a build error. */
@@ -218,6 +229,8 @@ static const struct led_behavior behaviors[] = {
 #define D_FAULT BEHAVIOR_NINI_FAULT
 #define D_SAFETY BEHAVIOR_NINI_SAFETY
 #define D_STARTUP BEHAVIOR_NINI_STARTUP
+#define D_EXIT BEHAVIOR_NINI_EXIT
+#define D_MANUAL_EXIT BEHAVIOR_NINI_MANUAL_EXIT
 #else
 #define D_SUCCESS BEHAVIOR_SUCCESS
 #define D_OTA BEHAVIOR_OTA
@@ -227,6 +240,8 @@ static const struct led_behavior behaviors[] = {
 #define D_FAULT BEHAVIOR_FAULT
 #define D_SAFETY BEHAVIOR_SAFETY
 #define D_STARTUP BEHAVIOR_STARTUP
+#define D_EXIT BEHAVIOR_EXIT
+#define D_MANUAL_EXIT BEHAVIOR_MANUAL_EXIT
 #endif
 static const uint8_t semantic_behaviors[] = {
 	BEHAVIOR_ACK, /* LED_NONE is rejected before lookup */
@@ -262,9 +277,9 @@ static const uint8_t semantic_behaviors[] = {
 	D_FAULT, /* LED_BLOCKING_FAULT */
 	D_SAFETY,
 	BEHAVIOR_IDENTIFY,
-	BEHAVIOR_EXIT,
+	D_EXIT,
 	BEHAVIOR_BUTTON_HOLD,
-	BEHAVIOR_MANUAL_EXIT,
+	D_MANUAL_EXIT,
 	D_STARTUP,
 #if CONFIG_NINI_LED_DAILY
 	BEHAVIOR_NINI_WORK,     /* LED_NINI_WORK */

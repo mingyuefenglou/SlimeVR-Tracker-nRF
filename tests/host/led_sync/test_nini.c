@@ -131,17 +131,17 @@ static void test_nini_events(void)
 /* 时间轴锚点（形状逐值复刻旧分支线性三角/微呼吸/方波） */
 static void test_timeline_anchors(void)
 {
-	/* 工作绿：1200 线性升 + 1200 线性降，灭至 20s 栅格 */
-	assert(led_timeline(LED_STYLE_NINI_WORK, 0, false, false).value_pptt == 0);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 600, false, false).value_pptt == 5000);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 1200, false, false).value_pptt == 10000);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 1800, false, false).value_pptt == 5000);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 2400, false, false).value_pptt == 0);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 5000, false, false).value_pptt == 0);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 20000 + 1200, false, false).value_pptt == 10000);
-	assert(led_timeline(LED_STYLE_NINI_WORK, 600, false, false).fading);
-	struct led_envelope envelope = led_timeline(LED_STYLE_NINI_WORK, 5000, false, false);
-	assert(!envelope.fading && envelope.next_ms == 15000);
+	/* 工作绿（2026-12-19）：每 3s 硬亮 300ms，走网络相位（与 receiver 在岗绿同闪） */
+	assert(led_timeline(LED_STYLE_NINI_WORK, 0, false, false).value_pptt == 10000);
+	assert(led_timeline(LED_STYLE_NINI_WORK, 299, false, false).value_pptt == 10000);
+	assert(led_timeline(LED_STYLE_NINI_WORK, 300, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_WORK, 2999, false, false).value_pptt == 0);
+	assert(led_timeline(LED_STYLE_NINI_WORK, 3000, false, false).value_pptt == 10000);
+	assert(!led_timeline(LED_STYLE_NINI_WORK, 0, false, false).fading);
+	struct led_envelope envelope = led_timeline(LED_STYLE_NINI_WORK, 0, false, false);
+	assert(!envelope.fading && envelope.next_ms == 300);
+	envelope = led_timeline(LED_STYLE_NINI_WORK, 300, false, false);
+	assert(envelope.next_ms == 2700);
 
 	/* 充电/充满 5s 循环：1.8s 线性升 / 2.4s 线性降 / 0.8s 灭（2026-12-17 重做） */
 	assert(led_timeline(LED_STYLE_NINI_CHARGE_CYCLE, 0, false, false).value_pptt == 0);
@@ -406,6 +406,33 @@ static void test_cal_gradient(void)
 	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
 }
 
+/* 2026-12-19：退出灯语全彩渐灭——上游 EXIT(NEUTRAL)/MANUAL_EXIT(INTERACTION) 在三色离散板
+ * 回退成红通道；NINI 下两语义换 FULL 角色 + MANUAL_EXIT 渐灭样式，按键关机/重启/DFU 与
+ * 远程/命令关机统一全彩 1.5s。 */
+static void test_exit_full_colour(void)
+{
+	const struct led_behavior *exit = led_behavior_get(LED_EXIT_PENDING);
+	assert(exit->role == LED_ROLE_FULL && exit->style == LED_STYLE_MANUAL_EXIT);
+	assert(exit->level == LED_LEVEL_NOTICE && exit->duration_ms == LED_MANUAL_EXIT_VISUAL_MS);
+	const struct led_behavior *manual = led_behavior_get(LED_MANUAL_EXIT);
+	assert(manual->role == LED_ROLE_FULL && manual->style == LED_STYLE_MANUAL_EXIT);
+	assert(manual->level == LED_LEVEL_NOTICE && manual->duration_ms == LED_MANUAL_EXIT_VISUAL_MS);
+
+	host_reset(LED_CAP_TRI_DISCRETE);
+	publish_link_facts(true, true, true);
+	host_step(5000);
+	assert(host_dual); /* 铺垫：WORK+LINK 双写 */
+	struct led_token tok = host_begin(LED_OWNER_SYSTEM, LED_MANUAL_EXIT);
+	host_step(5000); /* 250ms 灭段内：全暗（但 FULL 轨在位） */
+	assert(engine.winner.semantic == LED_MANUAL_EXIT && host_role == LED_ROLE_FULL && host_value == 0);
+	host_step(5300); /* 渐灭中：FULL 角色、三通道同写、值递减 */
+	assert(host_role == LED_ROLE_FULL && !host_dual);
+	assert(host_value > 0 && host_value < 10000);
+	host_step(5500);
+	assert(host_role == LED_ROLE_FULL && host_value > 0 && host_value < 10000);
+	(void)tok;
+}
+
 /* 运行期因子：静止降亮（OTA 豁免）/等待上限/亮度与映射 API */
 static void test_runtime_factors(void)
 {
@@ -459,23 +486,28 @@ static void test_network_phase(void)
 {
 	host_reset(LED_CAP_TRI_DISCRETE);
 	host_network_available = true;
-	/* 16384 ticks = 500ms 相位的网络时间：本地 5000ms 相位本是 WORK 灭段，网络相位 500ms */
+	/* 16384 ticks = 500ms 相位的网络时间：本地 5000ms 相位本是 WORK 灭段；WORK 3s 栅格下
+	 * 网络相位 500ms 也是灭段（≥300ms），100ms 相位则是亮段 */
 	host_network_raw = 16384;
 	host_step(5000);
 	assert(engine.winner.semantic == LED_NINI_WORK);
-	assert(host_value == 500 * 10000 / 1200);
+	assert(host_value == 0);
+	host_network_raw = 3277; /* floor(3277*1000/32768)=100ms 相位 → 亮段 */
+	host_step(5010);
+	assert(host_value == 10000);
+	host_step(5010);
 
-	/* 链路轨同网络相位：10600ms → LINK_LIVE 升段 600/1200 → 5000；WORK 同相位灭段 */
+	/* 链路轨同网络相位：10600ms → LINK_LIVE 升段 600/1200 → 5000；WORK 同相位（1600ms）灭段 */
 	publish_link_facts(true, true, true);
 	host_network_raw = 347350; /* floor(347350*1000/32768)=10600ms 相位 */
-	host_step(5010);
+	host_step(5020);
 	assert(host_dual);
 	assert(host_value_a == 0 && host_value_b == 5000);
 
 	/* 充电 5s 循环同网络相位：1000ms → 升段 1000/1800 → 5555 */
 	host_network_raw = 32768; /* 1000ms */
 	led_power_publish(LED_POWER_CHARGING, false);
-	host_step(5020);
+	host_step(5030);
 	assert(engine.winner.semantic == LED_CHARGING);
 	assert(host_value_a == 1000 * 10000 / 1800);
 	assert(host_value_b == 0); /* 链路轨同相位 1000ms → 灭段 */
@@ -488,10 +520,18 @@ static void test_network_phase(void)
 	publish_link_facts(false, false, false);
 	host_step(600);
 	uint32_t lp = led_sync_phase_ms(
-		led_sync_kernel_ticks(k_uptime_ticks(), CONFIG_SYS_CLOCK_TICKS_PER_SEC), 20000);
-	assert(lp < 1200);
+		led_sync_kernel_ticks(k_uptime_ticks(), CONFIG_SYS_CLOCK_TICKS_PER_SEC), 3000);
+	assert(lp >= 599 && lp <= 601); /* tick 截断 ±1ms */
 	assert(engine.winner.semantic == LED_NINI_WORK);
-	assert(host_value == lp * 10000 / 1200);
+	assert(host_value == 0); /* 600ms 本地相位 = 灭段 */
+	host_step(2999);
+	assert(host_value == 0); /* 相位 2999：灭段末 */
+	host_step(3000); /* 3s 栅格相位 0 → 亮 */
+	assert(host_value == 10000);
+	host_step(3299);
+	assert(host_value == 10000); /* 相位 299：亮段末 */
+	host_step(3400); /* 相位 400 → 灭（避开 tick 截断 ±1ms） */
+	assert(host_value == 0);
 }
 #endif
 
@@ -506,9 +546,10 @@ int main(void)
 	(void)test_button_feedback;
 	(void)test_timeline_anchors;
 	(void)test_cal_gradient;
+	(void)test_exit_full_colour;
 	(void)test_runtime_factors;
 	test_network_phase();
-	puts("nini daily LED: network phase sync (WORK/LINK/CHARGING + local fallback) passed");
+	puts("nini daily LED: network phase sync (WORK 3s blip/LINK/CHARGING + local fallback) passed");
 #else
 	test_background_mapping();
 	test_reshaped_semantics();
@@ -517,6 +558,7 @@ int main(void)
 	test_button_feedback();
 	test_timeline_anchors();
 	test_cal_gradient();
+	test_exit_full_colour();
 	test_runtime_factors();
 	puts("nini daily LED: background mapping/wall grid/reshaped semantics/timeline/runtime factors passed");
 #endif

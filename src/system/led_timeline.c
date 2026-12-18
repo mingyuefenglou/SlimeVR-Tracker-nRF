@@ -41,7 +41,9 @@ static const struct segment startup[] = {
  * 2.4s 降+0.8s 灭，2026-12-17 用户定）/ 低电红（750+750，灭至 6s）/
  * 故障红深呼吸（600+600，灭至 5s）/ OTA 蓝快呼吸（600+600 连续）/
  * 完成全彩闪（150/150×4）/ OTA 屏蔽提示绿三角（600+600 一次）。 */
-static const struct segment nini_work[] = {{1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {17600, SEGMENT_OFF}};
+/* 2026-12-19 用户拍板：工作绿改为每 3s 硬亮 300ms（走网络相位），与 receiver 的
+ * 在岗绿（now%3000<300）同时同频同闪；蓝链路轨 20s 栅格不动。 */
+static const struct segment nini_work[] = {{300, SEGMENT_ON}, {2700, SEGMENT_OFF}};
 static const struct segment nini_charge_cycle[] = {{1800, SEGMENT_LINEAR_UP}, {2400, SEGMENT_LINEAR_DOWN}, {800, SEGMENT_OFF}};
 static const struct segment nini_low[] = {{750, SEGMENT_LINEAR_UP}, {750, SEGMENT_LINEAR_DOWN}, {4500, SEGMENT_OFF}};
 static const struct segment nini_fault[] = {{600, SEGMENT_LINEAR_UP}, {600, SEGMENT_LINEAR_DOWN}, {3800, SEGMENT_OFF}};
@@ -77,7 +79,7 @@ static const struct timeline timelines[] = {
 	[LED_STYLE_BUTTON_HOLD] = {.hold = true},
 	[LED_STYLE_STARTUP] = {startup, LED_STARTUP_VISUAL_MS, 6, false},
 #if CONFIG_NINI_LED_DAILY
-	[LED_STYLE_NINI_WORK] = {nini_work, 20000, 3, false},
+	[LED_STYLE_NINI_WORK] = {nini_work, 3000, 2, false},
 	[LED_STYLE_NINI_CHARGE_CYCLE] = {nini_charge_cycle, 5000, 3, false},
 	[LED_STYLE_NINI_LOW] = {nini_low, 6000, 3, false},
 	[LED_STYLE_NINI_FAULT] = {nini_fault, 5000, 3, false},
