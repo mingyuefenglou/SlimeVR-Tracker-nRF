@@ -318,6 +318,10 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 
 	magneto_reset();
 
+#if CONFIG_NINI_LED_DAILY
+	/* P2e 校准渐变：起飞（fact API，不占 owner/token）。 */
+	led_nini_cal_progress(0, true);
+#endif
 	LOG_INF("Starting accelerometer calibration (Target: %d orientations)", CALIB_TARGET_SAMPLES);
 	LOG_INF("Please rotate device to random orientations and hold still.");
 
@@ -343,6 +347,9 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 			if (sensor_wait_accel_observation(&observation, K_MSEC(1000))) {
 				cal_event_end(op, CAL_OUTCOME_FAILED, CAL_PHASE_WAIT_POSE, CAL_REASON_SAMPLE_TIMEOUT);
 				tracker_events_notify();
+#if CONFIG_NINI_LED_DAILY
+				led_nini_cal_progress(0, false);
+#endif
 				return -2; // Timeout, magneto state not handled here
 			}
 
@@ -405,6 +412,9 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 				*captured_count_out = captured_count;
 			}
 			// Return -3 for timeout with captured_count available for partial save decision
+#if CONFIG_NINI_LED_DAILY
+			led_nini_cal_progress(0, false);
+#endif
 			return -3;
 		}
 
@@ -434,6 +444,9 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 			if (sensor_wait_accel(rawData, K_MSEC(1000))) {
 				cal_event_end(op, CAL_OUTCOME_FAILED, CAL_PHASE_CAPTURE_POSE, CAL_REASON_SAMPLE_TIMEOUT);
 				tracker_events_notify();
+#if CONFIG_NINI_LED_DAILY
+				led_nini_cal_progress(0, false);
+#endif
 				return -2;
 			}
 
@@ -468,6 +481,10 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 		}
 
 		captured_count++;
+#if CONFIG_NINI_LED_DAILY
+		/* P2e 校准渐变：进度 = captured_count/18。 */
+		led_nini_cal_progress((uint16_t)((uint32_t)captured_count * 10000U / CALIB_TARGET_SAMPLES), true);
+#endif
 		rest_state.initialized = false;
 		cal_event_step(op, CAL_PHASE_POSE_DONE, captured_count);
 		tracker_events_notify();
@@ -494,9 +511,15 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 	if (err) {
 		cal_event_end(op, CAL_OUTCOME_FAILED, CAL_PHASE_FIT, CAL_REASON_FIT_ERROR);
 		tracker_events_notify();
+#if CONFIG_NINI_LED_DAILY
+		led_nini_cal_progress(0, false);
+#endif
 		return err;
 	}
 
+#if CONFIG_NINI_LED_DAILY
+	led_nini_cal_progress(0, false);
+#endif
 	LOG_INF("Calibration calculation complete.");
 	return 0;
 }

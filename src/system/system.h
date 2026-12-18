@@ -125,5 +125,9 @@ void sys_skip_dfu(void);
 void sys_reset_mode(uint8_t mode);
 
 void sys_print_last_fatal(void);
+#if CONFIG_NINI_LED_DAILY
+/* 开机 60s 健康标记（power_check_boot_success 调用）；fatal handler 据此选 0xE4 魔数。 */
+void sys_nini_mark_healthy(void);
+#endif
 
 #endif

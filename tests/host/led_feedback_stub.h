@@ -63,5 +63,17 @@ void led_maintenance_publish(enum led_owner owner, bool active) { (void)owner; (
 void led_operation_publish(enum led_owner owner, bool ota, bool heated) { (void)owner; (void)ota; (void)heated; }
 void led_quiesce(void) { led_test_quiesced = true; }
 void led_shutdown(void) { led_quiesce(); }
+#if CONFIG_NINI_LED_DAILY
+/* P2e 校准渐变 fact API 桩：记录最近一次进度/激活态供业务夹具断言。 */
+static uint16_t led_test_cal_progress;
+static bool led_test_cal_active;
+static unsigned led_test_cal_calls;
+void led_nini_cal_progress(uint16_t progress_pptt, bool active)
+{
+	led_test_cal_progress = progress_pptt;
+	led_test_cal_active = active;
+	++led_test_cal_calls;
+}
+#endif
 
 #endif

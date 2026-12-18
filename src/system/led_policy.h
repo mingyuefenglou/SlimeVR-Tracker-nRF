@@ -75,6 +75,8 @@ struct led_engine {
 	uint32_t visible_origin_ms;
 #if CONFIG_NINI_LED_DAILY
 	bool nini_low; /* 低电事实（替代上游 LOW 窗口；e->low 在 NINI 下永不置位） */
+	uint16_t nini_cal_progress; /* P2e 校准进度 0..10000（fact API，前景注入） */
+	bool nini_cal_active;
 #endif
 	struct led_selection winner;
 #if CONFIG_NINI_LED_DAILY

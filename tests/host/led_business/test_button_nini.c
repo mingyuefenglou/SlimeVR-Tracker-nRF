@@ -28,6 +28,27 @@ static unsigned shutdown_requests, reboot_requests, calibration_requests, clear_
 static uint8_t group_count;
 static int button_thread_id;
 static jmp_buf script_finished;
+
+/* D 去抖夹具：k_timer 模型（单一确认定时器；时间循环里到期触发 = 系统定时器 ISR 上下文）。
+ * 与 system.c 同步：NINI_BUTTON_DEBOUNCE_MS=30，每个边沿重启定时器。 */
+struct k_timer { bool armed; uint32_t deadline; };
+static struct k_timer nini_button_debounce_timer;
+static bool nini_button_raw_level, nini_button_applied_level;
+static int64_t nini_button_edge_ms;
+static int64_t trace_press_time, trace_duration, trace_started;
+#define NINI_BUTTON_DEBOUNCE_MS 30
+#define K_NO_WAIT ((k_timeout_t)0)
+#ifndef ARG_UNUSED
+#define ARG_UNUSED(x) (void)(x)
+#endif
+static void k_timer_start(struct k_timer *t, int64_t duration, int64_t period)
+{
+	(void)period;
+	t->armed = true;
+	t->deadline = host_now_ms + (uint32_t)duration;
+}
+static void k_timer_stop(struct k_timer *t) { t->armed = false; }
+static void host_timers_tick(void);
 static bool button_read(void) { return physical_pressed; }
 static int button0;
 static int gpio_pin_get_dt(const int *pin) { (void)pin; return physical_pressed; }
@@ -70,6 +91,23 @@ static void k_thread_abort(int thread) { (void)thread; assert(false); }
 #include "button_production.inc"
 #undef k_sem_take
 
+static void host_timers_tick(void)
+{
+	if (nini_button_debounce_timer.armed && host_now_ms >= nini_button_debounce_timer.deadline) {
+		nini_button_debounce_timer.armed = false;
+		button_debounce_expire(&nini_button_debounce_timer);
+	}
+	if (press_generation && press_time && trace_press_time == 0) {
+		trace_press_time = press_time;
+	}
+	if (last_press_duration > 0 && trace_duration == 0) {
+		trace_duration = last_press_duration;
+	}
+	if (last_press_started_at > 0 && trace_started == 0) {
+		trace_started = last_press_started_at;
+	}
+}
+
 struct action { uint32_t at_ms; bool pressed; };
 static struct action actions[16];
 static unsigned action_count, action_index;
@@ -90,6 +128,7 @@ static int button_sem_take(struct k_sem *sem, k_timeout_t timeout)
 	while (!sem->count && host_now_ms < until_ms) {
 		++host_now_ms;
 		apply_actions();
+		host_timers_tick(); /* 伪 IRQ：GPIO 边沿与确认定时器到期 */
 		host_step(host_now_ms); /* 真 LED 引擎跟随（hold/count 灯语） */
 		if (engine.winner.semantic == LED_NINI_PROGRESS) {
 			saw_progress = true;
@@ -113,6 +152,10 @@ static void reset_case(void)
 	group_count = 0;
 	action_count = action_index = 0;
 	saw_progress = false;
+	nini_button_raw_level = nini_button_applied_level = false;
+	nini_button_edge_ms = 0;
+	nini_button_debounce_timer = (struct k_timer){0};
+	trace_press_time = trace_duration = trace_started = 0;
 }
 static void add_edge(uint32_t at, bool pressed)
 {
@@ -172,6 +215,43 @@ int main(void)
 	assert(notices == 0);
 	assert(press_generation == 0); /* button_press_cancel 生效 */
 
-	puts("nini SW0 button thread: 1x no-op / 2x calibration / 3x clear-pair / OTA progress passed");
+	/* D 去抖 ① make-bounce：100 按下 / 105 释放 / 110 按下 / 250 释放 → 恰好一次按压
+	 * （press_time=110 边沿时刻、duration=140）、一次单击、确认灯不被抖动吞掉。 */
+	reset_case();
+	add_edge(100, true);
+	add_edge(105, false);
+	add_edge(110, true);
+	add_edge(250, false);
+	run_button(3000);
+	assert(notices == 1 && group_count == 1);
+	assert(trace_press_time == 110 && trace_started == 110 && trace_duration == 140);
+	assert(calibration_requests == 0 && clear_pair_requests == 0);
+	assert(shutdown_requests == 0 && reboot_requests == 0);
+
+	/* D 去抖 ② 毛刺 100-110（<30ms）→ 零按压、零灯语、零事件。 */
+	reset_case();
+	add_edge(100, true);
+	add_edge(110, false);
+	run_button(3000);
+	assert(notices == 0 && group_count == 0);
+	assert(trace_press_time == 0 && trace_duration == 0 && trace_started == 0);
+	assert(calibration_requests == 0 && clear_pair_requests == 0);
+	assert(shutdown_requests == 0 && reboot_requests == 0);
+
+	/* D 去抖 ③ break-bounce（100-180 + 185-190）→ 一次按压（100 起、190 止，duration=90），
+	 * 无额外 generation；随后第二击 600-680 → 2 击=校准（确认灯正常）。 */
+	reset_case();
+	add_edge(100, true);
+	add_edge(180, false);
+	add_edge(185, true);
+	add_edge(190, false);
+	add_click(600, 680);
+	run_button(3500);
+	assert(notices == 1 && group_count == 2);
+	assert(calibration_requests == 1 && clear_pair_requests == 0);
+	assert(trace_press_time == 100 && trace_started == 100 && trace_duration == 90);
+	assert(shutdown_requests == 0 && reboot_requests == 0);
+
+	puts("nini SW0 button thread: 1x no-op / 2x calibration / 3x clear-pair / OTA progress / debounce passed");
 	return 0;
 }

@@ -42,6 +42,7 @@ enum behavior_id {
 	BEHAVIOR_NINI_PROGRESS,
 	BEHAVIOR_NINI_LINK_LIVE,
 	BEHAVIOR_NINI_LINK_WAIT,
+	BEHAVIOR_NINI_CAL_PROGRESS,
 #endif
 	BEHAVIOR_COUNT
 };
@@ -200,6 +201,10 @@ static const struct led_behavior behaviors[] = {
 		.style = LED_STYLE_NINI_LINK_WAIT, .role = LED_ROLE_LINK, .level = 5000,
 		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
 	},
+	[BEHAVIOR_NINI_CAL_PROGRESS] = { /* P2e 校准渐变：红→绿随进度（worker 特判双写），HOLD task_rank 2 */
+		.style = LED_STYLE_SOLID, .role = LED_ROLE_NEGATIVE, .level = LED_LEVEL_NOTICE,
+		.extent = LED_HOLD, .priority = LED_PRIORITY_TASK, .task_rank = 2
+	},
 #endif
 };
 /* Dense semantic order makes adding any enum without a map entry a build error. */
@@ -266,6 +271,7 @@ static const uint8_t semantic_behaviors[] = {
 	BEHAVIOR_NINI_PROGRESS, /* LED_NINI_PROGRESS */
 	BEHAVIOR_NINI_LINK_LIVE, /* LED_NINI_LINK_LIVE */
 	BEHAVIOR_NINI_LINK_WAIT, /* LED_NINI_LINK_WAIT */
+	BEHAVIOR_NINI_CAL_PROGRESS, /* LED_NINI_CAL_PROGRESS */
 #endif
 };
 _Static_assert(sizeof(behaviors) / sizeof(behaviors[0]) == BEHAVIOR_COUNT, "LED behavior missing descriptor");
@@ -290,7 +296,7 @@ const char *led_behavior_name(enum led_semantic semantic)
 		"sensor_missing", "sensor_fault", "blocking_fault", "safety_fault", "identify", "exit_pending",
 		"button_hold", "manual_exit", "startup"
 #if CONFIG_NINI_LED_DAILY
-		, "nini_work", "nini_progress", "nini_link_live", "nini_link_wait"
+		, "nini_work", "nini_progress", "nini_link_live", "nini_link_wait", "nini_cal_progress"
 #endif
 	};
 	_Static_assert(sizeof(names) / sizeof(names[0]) == LED_SEMANTIC_COUNT, "LED semantic missing debug name");

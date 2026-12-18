@@ -1000,6 +1000,9 @@ static void power_check_boot_success(int64_t boot_uptime_ms)
 	}
 #endif
 	watchdog_mark_boot_success();
+#if CONFIG_NINI_LED_DAILY
+	sys_nini_mark_healthy();
+#endif
 	boot_success_checked = true;
 }
 
@@ -1049,6 +1052,48 @@ static void power_thread(void)
 			} else if (gp >= 0xD0 && gp < 0xDE) {
 				LOG_WRN("OTA RAM engine GPREGRET=0x%02X (last stage before reset)", gp);
 			}
+#if CONFIG_NINI_LED_DAILY
+			/* NINI 崩溃/复位诊断（2026-12-18）：任意非零 GPREGRET 给含义 +
+			 * 复位原因 + 看门狗计数；GPREGRET2 的 fatal reason 由
+			 * sys_print_last_fatal 打印并清零。 */
+			if (gp != 0 && gp < 0xD0) {
+				const char *meaning = "unknown";
+				switch (gp) {
+				case ADAFRUIT_WDT_RETRY_1:
+					meaning = "wdt retry 1";
+					break;
+				case ADAFRUIT_WDT_RETRY_2:
+					meaning = "wdt retry 2";
+					break;
+				case ADAFRUIT_FATAL_RECOVERY:
+					meaning = "fatal recovery (permanent DFU)";
+					break;
+				case ADAFRUIT_TRANSIENT_CRASH_MAGIC:
+					meaning = "post-healthy crash (BL 60s DFU)";
+					break;
+				case ADAFRUIT_DFU_MAGIC_UF2_RESET:
+					meaning = "UF2 DFU request";
+					break;
+				case ADAFRUIT_DFU_MAGIC_OTA_RESET:
+					meaning = "OTA DFU request";
+					break;
+				case ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET:
+					meaning = "serial-only DFU request";
+					break;
+				case ADAFRUIT_DFU_MAGIC_SKIP:
+					meaning = "dfu skip";
+					break;
+				default:
+					break;
+				}
+				LOG_WRN("GPREGRET=0x%02X (%s)", gp, meaning);
+			}
+			LOG_INF("Reset reason: 0x%08x; watchdog total=%u channel=%u at_ms=%u",
+				sys_get_reset_reason(), retained->watchdog_state.total_wdt_resets,
+				retained->watchdog_state.last_failed_channel,
+				retained->watchdog_state.last_reset_uptime);
+			sys_print_last_fatal();
+#endif
 		}
 
 		power_check_boot_success(system_uptime_since_boot_ms());

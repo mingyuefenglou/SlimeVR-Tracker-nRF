@@ -571,6 +571,15 @@ static struct led_selection foreground(struct led_engine *e, uint32_t now_ms)
 {
 	struct led_selection out = selection(LED_NONE, LED_OWNER_SYSTEM, 0, 0, false, false);
 	uint8_t best_rank = UINT8_MAX;
+#if CONFIG_NINI_LED_DAILY
+	/* P2e 校准渐变：fact 注入前景，占用 task_rank 2。OTA（rank 1）仍能压过；
+	 * WAIT_MOVE/COLLECT_STILL（rank 2）不满足 < best_rank 压不过 → 渐变独占；
+	 * 优先级 TASK 自动把背景/链路轨压掉。不占 owner/token 状态机。 */
+	if (e->nini_cal_active) {
+		best_rank = 2;
+		out = selection(LED_NINI_CAL_PROGRESS, LED_OWNER_ACC, 0, 0x40000020U, false, false);
+	}
+#endif
 	for (enum led_owner owner = LED_OWNER_IMU; owner < LED_OWNER_COUNT; ++owner) {
 		struct led_owner_state *state = &e->owners[owner];
 		const struct led_behavior *behavior = led_behavior_get(state->semantic);

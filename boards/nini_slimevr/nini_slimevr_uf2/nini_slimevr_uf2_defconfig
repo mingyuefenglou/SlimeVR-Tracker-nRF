@@ -40,6 +40,9 @@ CONFIG_NINI_LED_DAILY=y
 # LED 网络同步（上游默认 y）：多台 tracker 的绿起伏/蓝心跳/充电循环按接收器时钟同相同闪；
 # 未配对/失联自动回落本地相位（P2b 曾误关，2026-12-17 恢复）。
 CONFIG_LED_NETWORK_SYNC=y
+# LED 线程栈 512→768（2026-12-18）：P2c 双轨写 + 网络相位抬高 worker 最深路径，
+# 512B + HW_STACK_PROTECTION 疑为 v32 随机 fatal→永久 DFU 的根因（-fstack-usage 复核）。
+CONFIG_LED_THREAD_STACK_SIZE=768
 
 #generate for adafruit uf2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y

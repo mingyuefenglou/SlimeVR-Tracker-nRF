@@ -344,6 +344,68 @@ static void test_button_feedback(void)
 	assert(engine.winner.button_count == 3 && host_role == LED_ROLE_LINK && host_value == 10000);
 }
 
+/* P2e 校准渐变：prog 0/5000/10000 的红/绿值与 ±10% 摆动；压过 WAIT_MOVE；
+ * 被 OTA(rank 1) 压；active=false 回落；链路轨被压（TASK）。 */
+static void test_cal_gradient(void)
+{
+	host_reset(LED_CAP_TRI_DISCRETE);
+	publish_link_facts(true, true, true);
+	host_step(2000);
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+
+	/* 起飞：prog=0 → 红基准 5000；t=2000 phase 0 → factor 9000 → red=4500, green=0 */
+	led_nini_cal_progress(0, true);
+	uint32_t wait = host_step(2000);
+	assert(wait <= LED_FRAME_MS); /* 渐变动画走帧节拍 */
+	assert(engine.winner.semantic == LED_NINI_CAL_PROGRESS);
+	assert(engine.winner.priority == LED_PRIORITY_TASK);
+	assert(engine.link_winner.semantic == LED_NONE); /* 链路轨被压 */
+	assert(host_dual); /* 双轨写：NEGATIVE 红 / POSITIVE 绿，level=NOTICE */
+	assert(host_role_a == LED_ROLE_NEGATIVE && host_level_a == LED_LEVEL_NOTICE);
+	assert(host_role_b == LED_ROLE_POSITIVE && host_level_b == LED_LEVEL_NOTICE);
+	assert(host_value_a == 4500 && host_value_b == 0);
+	/* 摆动峰：phase 1000 → factor 11000 → red=5500 */
+	host_step(3000);
+	assert(host_value_a == 5500 && host_value_b == 0);
+
+	/* prog=5000：红 2500 / 绿 5000 基准（×0.9 = 2250/4500；×1.1 = 2750/5500） */
+	led_nini_cal_progress(5000, true);
+	host_step(4000);
+	assert(host_value_a == 2250 && host_value_b == 4500);
+	host_step(5000);
+	assert(host_value_a == 2750 && host_value_b == 5500);
+
+	/* prog=10000：红 0、绿 10000 基准（×0.9 = 9000；×1.1 = 11000 钳 10000） */
+	led_nini_cal_progress(10000, true);
+	host_step(6000);
+	assert(host_value_a == 0 && host_value_b == 9000);
+	host_step(7000);
+	assert(host_value_a == 0 && host_value_b == 10000);
+
+	/* 压过 WAIT_MOVE owner 态（同为 task_rank 2 → 不满足 < best_rank） */
+	struct led_token tok = led_begin(LED_OWNER_MAG, led_request_id());
+	assert(led_state(tok, 1, LED_WAIT_MOVE) == LED_ADMITTED);
+	host_step(7100);
+	assert(engine.winner.semantic == LED_NINI_CAL_PROGRESS);
+	assert(engine.winner.owner == LED_OWNER_ACC);
+
+	/* OTA（rank 1）仍能压过渐变 */
+	led_operation_publish(LED_OWNER_SENSOR, true, false);
+	host_step(7200);
+	assert(engine.winner.semantic == LED_OTA_ACTIVE && !host_dual);
+	led_operation_publish(LED_OWNER_SENSOR, false, false);
+	host_step(7300);
+	assert(engine.winner.semantic == LED_NINI_CAL_PROGRESS);
+
+	/* active=false 回落：先回 WAIT_MOVE owner 态，清 token 后台恢复 WORK+LINK 双写 */
+	led_nini_cal_progress(0, false);
+	host_step(7400);
+	assert(engine.winner.semantic == LED_WAIT_MOVE);
+	assert(led_state(tok, 2, LED_NONE) == LED_ADMITTED);
+	host_step(7500);
+	assert(engine.winner.semantic == LED_NINI_WORK && host_dual);
+}
+
 /* 运行期因子：静止降亮（OTA 豁免）/等待上限/亮度与映射 API */
 static void test_runtime_factors(void)
 {
@@ -443,6 +505,7 @@ int main(void)
 	(void)test_link_track;
 	(void)test_button_feedback;
 	(void)test_timeline_anchors;
+	(void)test_cal_gradient;
 	(void)test_runtime_factors;
 	test_network_phase();
 	puts("nini daily LED: network phase sync (WORK/LINK/CHARGING + local fallback) passed");
@@ -453,6 +516,7 @@ int main(void)
 	test_link_track();
 	test_button_feedback();
 	test_timeline_anchors();
+	test_cal_gradient();
 	test_runtime_factors();
 	puts("nini daily LED: background mapping/wall grid/reshaped semantics/timeline/runtime factors passed");
 #endif

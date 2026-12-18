@@ -59,6 +59,10 @@ ota_production += "\n" + function(ota, "esb_ota_handle_begin")
 button_production = "\n".join(function(system, name) for name in (
     "button_interrupt_handler", "button_press_cancel", "button_status_clear_if_idle", "button_thread",
 ))
+# P2d+去抖（D）：nini 30ms 电平确认的两个函数仅 NINI 夹具编入（非 NINI 夹具被 #if 跳过）。
+button_production += "\n#if CONFIG_NINI_LED_DAILY\n" + "\n".join(
+    function(system, name) for name in ("button_edge_apply", "button_debounce_expire")
+) + "\n#endif\n"
 button_production = function(status, "status_ready") + "\n" + button_production
 # P2d SW0 阶梯夹具：只抽 sys_button_shutdown（nini 分支直接驱动，其余全桩）。
 ladder_production = function(system, "sys_button_shutdown") + "\n"

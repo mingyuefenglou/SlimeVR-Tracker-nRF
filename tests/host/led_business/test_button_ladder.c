@@ -24,6 +24,7 @@ static bool test_busy;
 static bool release_pending;
 static uint32_t release_at_ms;
 static unsigned release_consume_calls, reboot_counter_calls;
+static unsigned watchdog_feeds;
 static struct {
 	unsigned manual_exit;
 	bool reboot;
@@ -36,6 +37,8 @@ static inline unsigned int irq_lock(void) { return 0; }
 static inline void irq_unlock(unsigned int key) { (void)key; }
 static bool test_mode_get(void) { return test_busy; }
 static void reboot_counter_write(int value) { (void)value; ++reboot_counter_calls; }
+#define WDT_CHANNEL_BUTTON 4
+static void watchdog_feed(int channel) { (void)channel; ++watchdog_feeds; }
 static void button_release_consume(int64_t original_press_time)
 {
 	(void)original_press_time;
@@ -80,6 +83,7 @@ static void reset_case(void)
 	release_at_ms = 0;
 	release_consume_calls = 0;
 	reboot_counter_calls = 0;
+	watchdog_feeds = 0;
 	memset(&calls, 0, sizeof(calls));
 	enter_dfu_calls = 0;
 	memset(led_test_events, 0, sizeof(led_test_events));
@@ -108,22 +112,26 @@ int main(void)
 	assert(led_test_events[LED_CANCELLED] == 1 && led_test_events[LED_REJECTED] == 0);
 	assert(release_consume_calls == 1);
 	assert(!physical_pressed && press_generation == 0);
+	assert(watchdog_feeds > 0); /* 按住循环每轮喂 button 通道 WDT（A1 修） */
 
 	/* [2s,6s) 松手 = 关机（渐灭后 off；generation 0 让渐灭从松手起算） */
 	err = hold_then_release(2500);
 	assert(err == 0 && calls.manual_exit == 1 && !calls.reboot && calls.hold_generation == 0);
 	assert(enter_dfu_calls == 0 && led_test_events[LED_CANCELLED] == 0);
 	assert(reboot_counter_calls == 1);
+	assert(watchdog_feeds > 0);
 
 	/* [6s,10s) 松手 = 渐灭（LED_MANUAL_EXIT_MS）后 DFU */
 	err = hold_then_release(6500);
 	assert(err == 0 && calls.manual_exit == 0 && enter_dfu_calls == 1);
 	assert(host_now_ms >= 7500 + 1800); /* 6.5s 松手 + 1800ms 渐灭 */
+	assert(watchdog_feeds > 0);
 
 	/* [10s,12s) 松手 = 取消（重启须按满 12s） */
 	err = hold_then_release(10500);
 	assert(err == 1 && calls.manual_exit == 0 && enter_dfu_calls == 0);
 	assert(led_test_events[LED_CANCELLED] == 1);
+	assert(watchdog_feeds >= 400); /* 跨过 10s WDT 超时仍持续喂狗 */
 
 	/* 按满 12s（不松手）= 重启 */
 	reset_case();
@@ -132,6 +140,7 @@ int main(void)
 	assert(err == 0 && calls.manual_exit == 1 && calls.reboot && calls.hold_generation == 0);
 	assert(host_now_ms >= 13000 && host_now_ms < 13300);
 	assert(physical_pressed); /* 仍在按住时触发 */
+	assert(watchdog_feeds == 600); /* 600 轮 × 20ms 全程喂狗（修前 0 次 → WDT 打断） */
 
 	/* test mode 拒绝 12s 重启 */
 	reset_case();

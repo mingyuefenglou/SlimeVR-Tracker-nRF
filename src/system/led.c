@@ -395,6 +395,23 @@ void led_nini_get_map(uint8_t bind[3])
 		bind[i] = (colors[i] >= 1 && colors[i] <= 3) ? (uint8_t)(colors[i] - 1) : 0;
 	}
 }
+
+void led_nini_cal_progress(uint16_t progress_pptt, bool active)
+{
+	if (progress_pptt > 10000) {
+		progress_pptt = 10000;
+	}
+	k_spinlock_key_t key = k_spin_lock(&led_lock);
+	init_locked(local_ms());
+	bool changed = engine.nini_cal_active != active
+		|| (active && engine.nini_cal_progress != progress_pptt);
+	engine.nini_cal_progress = progress_pptt;
+	engine.nini_cal_active = active;
+	k_spin_unlock(&led_lock, key);
+	if (changed) {
+		k_sem_give(&led_changed);
+	}
+}
 #endif
 #ifdef CONFIG_LED_DEBUG
 void led_policy_snapshot(struct led_policy_view *view)
@@ -627,6 +644,7 @@ static uint32_t led_worker_step(void)
 			|| chosen.identity != engine.button_hold_identity);
 #if CONFIG_NINI_LED_DAILY
 	struct led_selection link_sel = engine.link_winner;
+	uint16_t nini_cal_prog = engine.nini_cal_progress;
 #endif
 	k_spin_unlock(&led_lock, key);
 	if (shutdown || cancelled) {
@@ -662,6 +680,9 @@ static uint32_t led_worker_step(void)
 		}
 	}
 	bool fading = envelope.fading || (link_on && link_env.fading);
+	if (chosen.semantic == LED_NINI_CAL_PROGRESS) {
+		fading = true; /* 校准渐变摆动需要 LED_FRAME_MS 帧节拍 */
+	}
 #else
 	bool fading = envelope.fading;
 #endif
@@ -686,7 +707,22 @@ static uint32_t led_worker_step(void)
 #if CONFIG_NINI_LED_DAILY
 	bool success;
 	bool black;
-	if (link_on) {
+	if (chosen.semantic == LED_NINI_CAL_PROGRESS && color_override < 0) {
+		/* P2e 校准渐变：红 (10000-prog)/2 → 绿 prog，±10% 2000ms 三角摆动。
+		 * 双轨写（NEGATIVE=红通道 / POSITIVE=绿通道），level=NOTICE 满刻度。 */
+		uint32_t phase = now_ms % 2000U;
+		uint32_t wob = phase < 1000U ? phase * 2U : (2000U - phase) * 2U; /* 0..2000 */
+		uint32_t factor = 9000U + wob;                                  /* 90..110% */
+		uint32_t red = ((uint32_t)(10000U - nini_cal_prog) / 2U) * factor / 10000U;
+		uint32_t green = (uint32_t)nini_cal_prog * factor / 10000U;
+		if (red > 10000U) red = 10000U;
+		if (green > 10000U) green = 10000U;
+		success = led_hw_write_dual(
+			LED_ROLE_NEGATIVE, LED_LEVEL_NOTICE, (uint16_t)red,
+			LED_ROLE_POSITIVE, LED_LEVEL_NOTICE, (uint16_t)green
+		);
+		black = red == 0 && green == 0;
+	} else if (link_on) {
 		success = led_hw_write_dual(
 			role, level, envelope.value_pptt,
 			link_behavior->role, link_behavior->level, link_env.value_pptt

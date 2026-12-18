@@ -56,8 +56,29 @@ static __noinit struct {
 } fatal_record;
 #define FATAL_RECORD_MAGIC 0x46544c36U
 
+#if CONFIG_NINI_LED_DAILY
+/* 健康运行标记：power_check_boot_success 在开机 60s 时置位（power.c）。
+ * fatal handler 据此区分「开机 60s 内崩溃 → 永久 DFU（0xE3）」与
+ * 「健康后崩溃 → 0xE4 → BL v14 60s 兜底 DFU 后自动回 app」。 */
+static atomic_t nini_healthy;
+
+void sys_nini_mark_healthy(void)
+{
+	atomic_set(&nini_healthy, 1);
+}
+#endif
+
 void sys_print_last_fatal(void)
 {
+#if CONFIG_NINI_LED_DAILY
+	/* GPREGRET2 = fatal reason（复位保留，读后清零）。nRF52833 只有 GPREGRET/GPREGRET2
+	 * 两个保留寄存器（无 GPREGRET3）→ pc 仍来自上方 __noinit fatal_record。 */
+	uint32_t retained_reason = NRF_POWER->GPREGRET2;
+	if (retained_reason) {
+		printk("Last fatal (retained): reason=%u\n", (unsigned)retained_reason);
+		NRF_POWER->GPREGRET2 = 0;
+	}
+#endif
 	if (fatal_record.magic == FATAL_RECORD_MAGIC &&
 	    fatal_record.check == (FATAL_RECORD_MAGIC ^ fatal_record.reason ^ fatal_record.pc)) {
 		printk("Last fatal: reason=%u pc=0x%08x\n", fatal_record.reason, fatal_record.pc);
@@ -76,6 +97,15 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 	fatal_record.magic = FATAL_RECORD_MAGIC;
 	__DSB();
 #if ADAFRUIT_FAULT_RECOVERY
+#if CONFIG_NINI_LED_DAILY
+	/* 崩溃诊断（2026-12-18）：GPREGRET2 空闲（CONFIG_SENSOR_FAST_WOM_WAKE 未开，BL 不碰），
+	 * 存 fatal reason，复位保留，由开机日志读出并清零；pc 在 __noinit fatal_record。
+	 * 注意 nRF52833 仅 GPREGRET/GPREGRET2 两个保留寄存器（无 GPREGRET3）。 */
+	NRF_POWER->GPREGRET2 = reason & 0xFFU;
+	if (atomic_get(&nini_healthy) && sys_bootloader_supports_recovery()) {
+		NRF_POWER->GPREGRET = ADAFRUIT_TRANSIENT_CRASH_MAGIC;
+	} else
+#endif
 	NRF_POWER->GPREGRET = sys_bootloader_supports_recovery() ?
 		ADAFRUIT_FATAL_RECOVERY : ADAFRUIT_DFU_MAGIC_UF2_RESET;
 	__DSB();
@@ -1261,9 +1291,57 @@ static uint32_t last_press_generation;
 static bool button_held_from_init;
 static bool button_wait_release;
 
+#if CONFIG_NINI_LED_DAILY
+/* 按键防抖（2026-12-18）：30ms 电平稳定确认。
+ * - ISR 只读原始电平：电平变化时记该电平的首个边沿时刻并（每次边沿）重启确认定时器；
+ * - 定时器到期（系统定时器 ISR 上下文）重读电平，确认仍等于记录电平且与「已应用电平」
+ *   不同 → 才走业务体 button_edge_apply；
+ * - 业务时间戳用「边沿时刻」（press_time / 长按时长从边沿起算，确认延迟不改变 1.2s 阈值）。
+ * 抖动（make/break-bounce）与 <30ms 毛刺完全不进业务与 LED；一次物理按压恰好一个 generation。 */
+#define NINI_BUTTON_DEBOUNCE_MS 30
+static bool nini_button_raw_level;
+static bool nini_button_applied_level;
+static int64_t nini_button_edge_ms;
+static void button_edge_apply(bool pressed, int64_t edge_ms);
+static void button_debounce_expire(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+	int level = gpio_pin_get_dt(&button0);
+	if (level < 0) {
+		return;
+	}
+	bool pressed = level > 0;
+	if (pressed != nini_button_raw_level || pressed == nini_button_applied_level) {
+		return; /* bounced back, or already applied */
+	}
+	nini_button_applied_level = pressed;
+	button_edge_apply(pressed, nini_button_edge_ms);
+}
+static K_TIMER_DEFINE(nini_button_debounce_timer, button_debounce_expire, NULL);
+#endif
+
 static void button_interrupt_handler(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
 {
 	int level = gpio_pin_get_dt(&button0);
+#if CONFIG_NINI_LED_DAILY
+	if (level < 0) {
+		k_timer_stop(&nini_button_debounce_timer);
+		if (press_generation) {
+			led_button_hold(press_generation, false, 0);
+		}
+		press_generation = 0;
+		press_time = 0;
+		last_press_duration = 0;
+		k_sem_give(&button_wake_sem);
+		return;
+	}
+	bool pressed = level > 0;
+	if (pressed != nini_button_raw_level) {
+		nini_button_raw_level = pressed;
+		nini_button_edge_ms = k_uptime_get();
+	}
+	k_timer_start(&nini_button_debounce_timer, K_MSEC(NINI_BUTTON_DEBOUNCE_MS), K_NO_WAIT);
+#else
 	if (level < 0) {
 		/* Unknown is neither a press nor a completed release gesture. */
 		if (press_generation) {
@@ -1304,7 +1382,41 @@ static void button_interrupt_handler(const struct device *dev, struct gpio_callb
 		press_generation = 0;
 	}
 	k_sem_give(&button_wake_sem);
+#endif
 }
+
+#if CONFIG_NINI_LED_DAILY
+static void button_edge_apply(bool pressed, int64_t edge_ms)
+{
+	if (pressed) {
+		if (button_wait_release || press_generation) return;
+		press_time = edge_ms;
+		press_generation = led_button_input();
+		/* Feedback facts only: all hardware remains owned by the LED worker. */
+		led_button_hold(press_generation, true, (uint32_t)edge_ms);
+		k_sem_give(&button_wake_sem);
+		return;
+	}
+	button_wait_release = false;
+	button_held_from_init = false;
+	if (press_generation) {
+		int64_t duration = edge_ms - press_time;
+		if (duration > 50) { /* Preserve business debounce independently of light. */
+			last_press_duration = duration;
+			last_press_started_at = press_time;
+			last_press_generation = press_generation;
+		}
+		/* A qualified release keeps its visual phase until atomic handoff.
+		 * Clearing it here would expose background before the thread polls. */
+		if (duration < LED_BUTTON_HOLD_MS) {
+			led_button_hold(press_generation, false, 0);
+		}
+		press_time = 0;
+		press_generation = 0;
+	}
+	k_sem_give(&button_wake_sem);
+}
+#endif
 
 static void button_release_consume(int64_t original_press_time)
 {
@@ -1369,6 +1481,12 @@ static int sys_button_init(void)
 	/* Main owns the wake hold. A USB wake still exposes it to the DFU filter. */
 	button_wait_release = level != 0;
 	button_held_from_init = !reset_vbus_reset && level > 0;
+#if CONFIG_NINI_LED_DAILY
+	/* 去抖状态与当前电平对齐（开机按住场景：已应用=按住，松手时才确认 release）。 */
+	nini_button_raw_level = level > 0;
+	nini_button_applied_level = level > 0;
+	nini_button_edge_ms = k_uptime_get();
+#endif
 	irq_unlock(key);
 	if (err) {
 		gpio_remove_callback(button0.port, &button_cb_data);
@@ -1720,6 +1838,8 @@ static int sys_button_shutdown(int64_t original_press_time, uint32_t hold_genera
 			LOG_INF("Button hold 12 s: reboot");
 			return sys_manual_exit_request(true, request, 0);
 		}
+		/* 按住循环最长 12s > button 通道 WDT 10s 超时 → 每轮喂狗（2026-12-18 修）。 */
+		watchdog_feed(WDT_CHANNEL_BUTTON);
 		k_msleep(20);
 	}
 #if BUTTON_EXISTS

@@ -61,6 +61,7 @@ enum led_semantic {
 	LED_NINI_PROGRESS,  /* nini OTA 屏蔽提示：绿三角一次（P2d 由 system.c 发布） */
 	LED_NINI_LINK_LIVE, /* nini 链路已连：蓝单拍心跳 @10s（链路轨） */
 	LED_NINI_LINK_WAIT, /* nini 未配对/断链：蓝双拍 @10s+@13s（链路轨） */
+	LED_NINI_CAL_PROGRESS, /* nini 磁校准进度：红→绿渐变 + ±10% 摆动（P2e） */
 #endif
 	LED_SEMANTIC_COUNT
 };
@@ -177,6 +178,9 @@ void led_nini_set_brightness(uint8_t pct);
 uint8_t led_nini_get_brightness(void);
 bool led_nini_set_map(const uint8_t bind[3]);
 void led_nini_get_map(uint8_t bind[3]);
+/* P2e 校准渐变（fact API，不走 owner/token）：progress_pptt 0..10000，active 置/清。
+ * 前景注入（TASK task_rank 2）：OTA(rank1) 可压过，WAIT_MOVE/COLLECT_STILL(rank2) 压不过。 */
+void led_nini_cal_progress(uint16_t progress_pptt, bool active);
 #endif
 
 #endif
