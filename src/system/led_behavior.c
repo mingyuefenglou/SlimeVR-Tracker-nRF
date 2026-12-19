@@ -155,9 +155,9 @@ static const struct led_behavior behaviors[] = {
 	},
 #if CONFIG_NINI_LED_DAILY
 	/* nini 日常族（形状参数逐值复刻旧分支 nini-5883；峰值由 level 承载） */
-	[BEHAVIOR_NINI_WORK] = { /* 工作绿：每 3s 硬亮 300ms（网络相位，与 receiver 在岗绿同闪，2026-12-19） */
+	[BEHAVIOR_NINI_WORK] = { /* 工作绿起伏：20s 栅格 @0s 三角 1200+1200 峰 5000（与蓝心跳等权交替；v35 退回原计划） */
 		.style = LED_STYLE_NINI_WORK, .role = LED_ROLE_POSITIVE, .level = 5000,
-		.extent = LED_LOOP, .duration_ms = 3000, .priority = LED_PRIORITY_BACKGROUND
+		.extent = LED_LOOP, .duration_ms = 20000, .priority = LED_PRIORITY_BACKGROUND
 	},
 	[BEHAVIOR_NINI_CHARGING] = { /* 充电红 5s 循环（1.8 升/2.4 降/0.8 灭），峰 60% 刻度（默认下 15% 占空） */
 		.style = LED_STYLE_NINI_CHARGE_CYCLE, .role = LED_ROLE_NEGATIVE, .level = 6000,
