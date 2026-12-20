@@ -9,8 +9,15 @@
  *   IDLE   ──通告 PONG──▶ ARMED（只记目标；每条通告刷新时间戳；照常收发）
  *   ARMED  ──receiver 静默（连续 N 个 PING 无应答，且距最后通告 ≥ QUIET）──▶ 申请切换
  *   ARMED  ──超过 ARMED_MS 没动静──▶ 过期（调用方清掉）
- *   切换成功──▶ PROBING ──合法 PONG──▶ 确认（调用方写 NVS + 确认灯）
+ *   切换成功──▶ PROBING ──合法 PONG──▶ CONFIRMED（中断侧只改状态）
+ *   CONFIRMED ──连接线程 nini_follow_finish()──▶ 写 NVS + 确认灯 + 清状态
  *   PROBING ──PROBE_MS 内无合法 PONG──▶ 超时（调用方清掉，既有失锁搜索兜底）
+ *
+ * 上下文约束（v37 修复）：nini_follow_announce() / nini_follow_confirm() 在 ESB
+ * 事件中断（PONG 处理）里调用，**只许纯内存写**——不得落盘、加锁、打日志；
+ * 落盘 / 确认灯 / 日志由连接线程（nini_follow_retune 的同一调用方）通过
+ * nini_follow_finish() 收尾。H1a 的 v36 曾在这里调 sys_write()（NVS 写 + 互斥锁），
+ * 在 2048B 中断栈上爆栈进 DFU。
  *
  * 本文件只有状态与判定（static inline、入参显式、无硬件依赖），可直接在 host
  * 上编译测试；射频动作（等空闲 → 让出 raw RX → flush → 设频 → 立即 PING）与
@@ -39,6 +46,7 @@ enum nini_follow_state {
 	NINI_FOLLOW_IDLE,
 	NINI_FOLLOW_ARMED,
 	NINI_FOLLOW_PROBING,
+	NINI_FOLLOW_CONFIRMED,
 };
 
 struct nini_follow {
@@ -128,10 +136,21 @@ static inline bool nini_follow_mark_switched(struct nini_follow *f, int64_t now)
 	return true;
 }
 
-/* 合法的 PONG 到达：PROBING 中 → 取出目标并清状态，返回 true（调用方写 NVS + 确认灯）。 */
-static inline bool nini_follow_confirm(struct nini_follow *f, uint8_t *target)
+/* 合法的 PONG 到达（ESB 事件中断里调用，只改状态、不许任何副作用）：
+ * PROBING → CONFIRMED。落盘 / 确认灯 / 日志由连接线程 nini_follow_finish() 收尾。 */
+static inline bool nini_follow_confirm(struct nini_follow *f)
 {
 	if (f->state != NINI_FOLLOW_PROBING) {
+		return false;
+	}
+	f->state = NINI_FOLLOW_CONFIRMED;
+	return true;
+}
+
+/* 连接线程收尾：取回已确认的目标并清状态（只生效一次），调用方随后写 NVS + 确认灯。 */
+static inline bool nini_follow_finish(struct nini_follow *f, uint8_t *target)
+{
+	if (f->state != NINI_FOLLOW_CONFIRMED) {
 		return false;
 	}
 	if (target) {
@@ -141,7 +160,7 @@ static inline bool nini_follow_confirm(struct nini_follow *f, uint8_t *target)
 	return true;
 }
 
-/* 切换后 PROBE_MS 内没有合法 PONG。 */
+/* 切换后 PROBE_MS 内没有合法 PONG（仅 PROBING；CONFIRMED 等线程收尾，不受此限）。 */
 static inline bool nini_follow_timed_out(const struct nini_follow *f, int64_t now)
 {
 	return f->state == NINI_FOLLOW_PROBING && now >= f->switched_ms &&

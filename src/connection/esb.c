@@ -298,7 +298,7 @@ static uint32_t received_channel_value = 0; // Store channel value from PONG dat
 static uint32_t executing_channel_value;
 #if CONFIG_NINI_CHANNEL_FOLLOW
 /* nini armed-follow 状态：收到通告只记目标；receiver 静默后自研轻量切换；
- * 合法 PONG 确认后才写 NVS 并播全彩。见 nini_follow.h。 */
+ * 合法 PONG 在中断里只标确认，写 NVS 并播全彩归连接线程。见 nini_follow.h。 */
 static struct nini_follow nini_follow;
 static int nini_follow_retune(uint8_t target);
 static int nini_follow_persist(uint8_t target);
@@ -2313,19 +2313,15 @@ static void esb_receive_pong(const struct esb_payload *payload)
 		/* nini armed-follow（主路径，只对已准入的 PONG 执行——必须在这里而不是下面的
 		 * 「非 NORMAL 命令」分支：切换后的确认 PONG 是 NORMAL 类型）：
 		 * ① 换信道通告只记目标并刷新时间戳，不立即切换——通告期间照常收发；
-		 * ② 轻量切换后收到的首个合法 PONG = 确认：写 NVS + 全彩确认灯。 */
+		 * ② 轻量切换后收到的首个合法 PONG = 确认：这里只改状态。本函数在 ESB 事件
+		 *    中断里跑（2048B 中断栈），只许纯内存写——写 NVS + 全彩确认灯由连接
+		 *    线程 poll 的 nini_follow_finish() 收尾（v36 在此直接 sys_write 爆栈进 DFU）。 */
 		if (pong_flags == ESB_PONG_FLAG_SET_CHANNEL) {
 			(void)nini_follow_announce(&nini_follow, sys_get_be32(&payload->data[8]), k_uptime_get());
 		} else if (pong_flags == ESB_PONG_FLAG_CLEAR_CHANNEL) {
 			(void)nini_follow_announce(&nini_follow, RADIO_RF_CHANNEL, k_uptime_get());
 		}
-		uint8_t nini_followed_channel = 0;
-		if (nini_follow_confirm(&nini_follow, &nini_followed_channel)) {
-			int nini_persist_err = nini_follow_persist(nini_followed_channel);
-			LOG_INF("nini: followed receiver to channel %u (persist %d)",
-				nini_followed_channel, nini_persist_err);
-			nini_follow_notify_success();
-		}
+		(void)nini_follow_confirm(&nini_follow);
 #endif
 
 		if (pong_flags == ESB_PONG_FLAG_WOM_CONTROL) {
@@ -4392,12 +4388,21 @@ bool esb_channel_search_poll(bool blocked)
 {
 #if CONFIG_NINI_CHANNEL_FOLLOW
 	/* nini armed-follow 节拍：必须放在 profile 1 提前 return 之前。
-	 * ARMED + receiver 静默 → 自研轻量切到通告目标；PROBING 超时或 armed 过期 →
-	 * 清掉，交给既有失锁搜索兜底（ping_failures 会自然到 3，从 target 起搜）。 */
+	 * ① 中断侧确认（CONFIRMED）→ 本线程收尾：写 NVS + 全彩确认灯 + 日志
+	 *    （落盘与上游配对持久化同处连接线程，不进 ESB 事件中断栈）；
+	 * ② ARMED + receiver 静默 → 自研轻量切到通告目标；
+	 * ③ PROBING 超时或 armed 过期 → 清掉，交给既有失锁搜索兜底
+	 *    （ping_failures 会自然到 3，从 target 起搜）。 */
 	{
 		int64_t nini_now = k_uptime_get();
-		if (nini_follow_wants_switch(&nini_follow, ping_failures, nini_now,
-					     blocked || esb_ota_is_active())) {
+		uint8_t nini_ch = 0;
+		if (nini_follow_finish(&nini_follow, &nini_ch)) {
+			int nini_persist_err = nini_follow_persist(nini_ch);
+			LOG_INF("nini: followed receiver to channel %u (persist %d)",
+				nini_ch, nini_persist_err);
+			nini_follow_notify_success();
+		} else if (nini_follow_wants_switch(&nini_follow, ping_failures, nini_now,
+						     blocked || esb_ota_is_active())) {
 			if (nini_follow_retune(nini_follow_target(&nini_follow)) == 0) {
 				(void)nini_follow_mark_switched(&nini_follow, nini_now);
 				LOG_INF("nini: receiver silent after channel announcement, switched to %u",

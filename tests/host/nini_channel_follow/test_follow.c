@@ -117,23 +117,46 @@ static int test_switch_confirm_timeout(void)
 	CHECK(!nini_follow_timed_out(&f, 5500));
 	CHECK(nini_follow_timed_out(&f, 5501));
 
-	/* 合法 PONG 确认：取出目标并清状态 */
-	uint8_t target = 0;
-	CHECK(nini_follow_confirm(&f, &target));
-	CHECK(target == 36);
-	CHECK(f.state == NINI_FOLLOW_IDLE && f.target == 0);
-	CHECK(!nini_follow_confirm(&f, &target));
+	/* 合法 PONG 确认（中断侧）：PROBING → CONFIRMED，只改状态，不动目标、不消费 */
+	CHECK(nini_follow_confirm(&f));
+	CHECK(f.state == NINI_FOLLOW_CONFIRMED && f.target == 36);
+	CHECK(!nini_follow_confirm(&f));
+	/* CONFIRMED：不再拦截、不再申请、不受探测超时约束 */
+	CHECK(!nini_follow_intercept(&f, 2600));
+	CHECK(!nini_follow_wants_switch(&f, 5, 4000, false));
 	CHECK(!nini_follow_timed_out(&f, 9000));
 
-	/* 非 PROBING 时 confirm 不生效 */
+	/* 线程收尾：取出目标并清状态，只生效一次 */
+	uint8_t target = 0;
+	CHECK(nini_follow_finish(&f, &target));
+	CHECK(target == 36);
+	CHECK(f.state == NINI_FOLLOW_IDLE && f.target == 0);
+	CHECK(!nini_follow_finish(&f, &target));
+	CHECK(!nini_follow_confirm(&f));
+	CHECK(!nini_follow_timed_out(&f, 9000));
+
+	/* 非 PROBING / 非 CONFIRMED 时 confirm 与 finish 不生效 */
 	CHECK(nini_follow_announce(&f, 84, 20000));
-	CHECK(!nini_follow_confirm(&f, &target));
+	CHECK(!nini_follow_confirm(&f));
 	CHECK(f.state == NINI_FOLLOW_ARMED);
+	CHECK(!nini_follow_finish(&f, &target));
 
 	/* PROBING 期间也受 armed 窗口约束（20000 + 10000） */
 	CHECK(nini_follow_mark_switched(&f, 29500));
 	CHECK(!nini_follow_expired(&f, 30000));
 	CHECK(nini_follow_expired(&f, 30001));
+
+	/* CONFIRMED 也受 armed 窗口约束兜底 */
+	CHECK(nini_follow_confirm(&f));
+	CHECK(f.state == NINI_FOLLOW_CONFIRMED);
+	CHECK(nini_follow_expired(&f, 30001));
+
+	/* finish 允许不取目标 */
+	CHECK(nini_follow_announce(&f, 9, 40000));
+	CHECK(nini_follow_mark_switched(&f, 41500));
+	CHECK(nini_follow_confirm(&f));
+	CHECK(nini_follow_finish(&f, NULL));
+	CHECK(f.state == NINI_FOLLOW_IDLE);
 	return 0;
 }
 
@@ -155,16 +178,19 @@ static int test_full_timeline(void)
 	CHECK(nini_follow_target(&f) == 52);
 	CHECK(nini_follow_mark_switched(&f, t0 + 3500));
 
-	/* 切换后立刻 PING → PONG 确认 */
+	/* 切换后立刻 PING → PONG 确认（中断侧只改状态）→ 连接线程收尾 */
+	CHECK(nini_follow_confirm(&f));
+	CHECK(f.state == NINI_FOLLOW_CONFIRMED && f.target == 52);
 	uint8_t target = 0;
-	CHECK(nini_follow_confirm(&f, &target));
+	CHECK(nini_follow_finish(&f, &target));
 	CHECK(target == 52 && f.state == NINI_FOLLOW_IDLE);
 
 	/* CLEAR_CHANNEL 通告：目标 = 默认信道，流程相同 */
 	CHECK(nini_follow_announce(&f, 84, t0 + 60000));
 	CHECK(nini_follow_target(&f) == 84);
 	CHECK(nini_follow_mark_switched(&f, t0 + 63500));
-	CHECK(nini_follow_confirm(&f, &target));
+	CHECK(nini_follow_confirm(&f));
+	CHECK(nini_follow_finish(&f, &target));
 	CHECK(target == 84);
 	return 0;
 }
