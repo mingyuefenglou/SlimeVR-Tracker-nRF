@@ -62,9 +62,14 @@ int esb_initialize(bool);
 void esb_deinitialize(void);
 /* Quiesce TX then re-init PTX (channel/NVS already applied in esb_initialize). */
 int esb_reinitialize(void);
+#if CONFIG_NINI_CHANNEL_FOLLOW
+/* nini：串口手动换台——自研轻量切换（射频忙短暂重试）+ 可选写 NVS + 确认灯。 */
+int nini_follow_manual_switch(uint8_t channel, bool persist);
+#else
 /* Channel control holds this boundary across storage and radio reinit. */
 int esb_channel_control_begin(void);
 void esb_channel_control_end(void);
+#endif
 /* Connection-owner rendezvous service; true reserves this iteration. */
 bool esb_channel_search_poll(bool blocked);
 

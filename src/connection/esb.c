@@ -64,7 +64,12 @@ int16_t ledger_window_detail, ledger_wait_lateness, ledger_repair_wait_lateness,
 #include "tdma.h"
 #include "relay_timing.h"
 #include "radio_capture.h"
+#if CONFIG_NINI_CHANNEL_FOLLOW
+/* nini：换信道跟随（armed-follow）自研实现，替换上游 channel_control 立即换台路径。 */
+#include "nini_follow.h"
+#else
 #include "channel_control.h"
+#endif
 #include "system/clock_control.h"
 #include "link_supervision.h"
 #include "relay.h"
@@ -291,6 +296,14 @@ static uint16_t executing_test_rate_tps = 0; // Snapshot for the in-flight TEST_
 static int64_t remote_command_receive_time = 0;
 static uint32_t received_channel_value = 0; // Store channel value from PONG data[8-11]
 static uint32_t executing_channel_value;
+#if CONFIG_NINI_CHANNEL_FOLLOW
+/* nini armed-follow 状态：收到通告只记目标；receiver 静默后自研轻量切换；
+ * 合法 PONG 确认后才写 NVS 并播全彩。见 nini_follow.h。 */
+static struct nini_follow nini_follow;
+static int nini_follow_retune(uint8_t target);
+static int nini_follow_persist(uint8_t target);
+static void nini_follow_notify_success(void);
+#endif
 static uint32_t received_test_rate_tps = 0; // Optional target TPS riding on TEST_MODE_ON (data[8-9])
 #if CONFIG_CONNECTION_RAW_COLLECTION
 static uint8_t received_batch_rate_hz;
@@ -609,6 +622,9 @@ static void esb_remote_cmd_dfu_ota(void)
 	sys_enter_dfu(true);
 }
 
+#if !CONFIG_NINI_CHANNEL_FOLLOW
+/* 上游「收到换信道命令立即执行」路径：nini 板改用 nini_follow（通告期间不切、
+ * receiver 静默后轻量切），这两条命令及其整模块重初始化实现不再编入。 */
 static void esb_remote_cmd_set_channel(void)
 {
 	LOG_INF("Executing remote command: SET_CHANNEL to %u", executing_channel_value);
@@ -630,6 +646,7 @@ static void esb_remote_cmd_clear_channel(void)
 		LOG_INF("RF channel cleared and ESB reinitialized with default channel %u", RADIO_RF_CHANNEL);
 	}
 }
+#endif
 
 static void esb_remote_cmd_sens_set(void)
 {
@@ -873,8 +890,10 @@ static const struct esb_remote_cmd esb_remote_cmds[] = {
 	{ESB_PONG_FLAG_CLEAR, "CLEAR", esb_remote_cmd_clear},
 	{ESB_PONG_FLAG_DFU, "DFU", esb_remote_cmd_dfu},
 	{ESB_PONG_FLAG_DFU_OTA, "DFU_OTA", esb_remote_cmd_dfu_ota},
+#if !CONFIG_NINI_CHANNEL_FOLLOW
 	{ESB_PONG_FLAG_SET_CHANNEL, "SET_CHANNEL", esb_remote_cmd_set_channel},
 	{ESB_PONG_FLAG_CLEAR_CHANNEL, "CLEAR_CHANNEL", esb_remote_cmd_clear_channel},
+#endif
 	{ESB_PONG_FLAG_SENS_SET, "SENS_SET", esb_remote_cmd_sens_set},
 	{ESB_PONG_FLAG_SENS_RESET, "SENS_RESET", esb_remote_cmd_sens_reset},
 	{ESB_PONG_FLAG_SENS_AUTO, "SENS_AUTO", esb_remote_cmd_sens_auto},
@@ -2289,6 +2308,25 @@ static void esb_receive_pong(const struct esb_payload *payload)
 				}
 			}
 		}
+
+#if CONFIG_NINI_CHANNEL_FOLLOW
+		/* nini armed-follow（主路径，只对已准入的 PONG 执行——必须在这里而不是下面的
+		 * 「非 NORMAL 命令」分支：切换后的确认 PONG 是 NORMAL 类型）：
+		 * ① 换信道通告只记目标并刷新时间戳，不立即切换——通告期间照常收发；
+		 * ② 轻量切换后收到的首个合法 PONG = 确认：写 NVS + 全彩确认灯。 */
+		if (pong_flags == ESB_PONG_FLAG_SET_CHANNEL) {
+			(void)nini_follow_announce(&nini_follow, sys_get_be32(&payload->data[8]), k_uptime_get());
+		} else if (pong_flags == ESB_PONG_FLAG_CLEAR_CHANNEL) {
+			(void)nini_follow_announce(&nini_follow, RADIO_RF_CHANNEL, k_uptime_get());
+		}
+		uint8_t nini_followed_channel = 0;
+		if (nini_follow_confirm(&nini_follow, &nini_followed_channel)) {
+			int nini_persist_err = nini_follow_persist(nini_followed_channel);
+			LOG_INF("nini: followed receiver to channel %u (persist %d)",
+				nini_followed_channel, nini_persist_err);
+			nini_follow_notify_success();
+		}
+#endif
 
 		if (pong_flags == ESB_PONG_FLAG_WOM_CONTROL) {
 #if CONFIG_CONNECTION_RAW_COLLECTION
@@ -4352,6 +4390,28 @@ int esb_write_relay(void)
  * Returns true while ordinary producer work must yield to rendezvous. */
 bool esb_channel_search_poll(bool blocked)
 {
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	/* nini armed-follow 节拍：必须放在 profile 1 提前 return 之前。
+	 * ARMED + receiver 静默 → 自研轻量切到通告目标；PROBING 超时或 armed 过期 →
+	 * 清掉，交给既有失锁搜索兜底（ping_failures 会自然到 3，从 target 起搜）。 */
+	{
+		int64_t nini_now = k_uptime_get();
+		if (nini_follow_wants_switch(&nini_follow, ping_failures, nini_now,
+					     blocked || esb_ota_is_active())) {
+			if (nini_follow_retune(nini_follow_target(&nini_follow)) == 0) {
+				(void)nini_follow_mark_switched(&nini_follow, nini_now);
+				LOG_INF("nini: receiver silent after channel announcement, switched to %u",
+					radio_channel);
+			}
+		} else if (nini_follow_timed_out(&nini_follow, nini_now)) {
+			LOG_INF("nini: channel follow to %u unconfirmed, falling back to search",
+				nini_follow_target(&nini_follow));
+			nini_follow_consume(&nini_follow);
+		} else if (nini_follow_expired(&nini_follow, nini_now)) {
+			nini_follow_consume(&nini_follow);
+		}
+	}
+#endif
 	/* A joiner's staging may already have promoted in the sensor thread.
 	 * The private fast path must not strand channel proof or a retune. */
 	if (!pair_provisional && !channel_wait_normal && !channel_search
@@ -4594,6 +4654,8 @@ bool esb_channel_search_poll(bool blocked)
 	return true;
 }
 
+#if !CONFIG_NINI_CHANNEL_FOLLOW
+/* 上游 channel_control 的边界（存储 + 整模块重初始化）；nini 板不编入。 */
 int esb_channel_control_begin(void)
 {
 	k_mutex_lock(&esb_radio_lock, K_FOREVER);
@@ -4610,6 +4672,85 @@ void esb_channel_control_end(void)
 	connection_request_ping_resync();
 	esb_raw_rx_resume();
 	k_mutex_unlock(&esb_radio_lock);
+}
+#else
+/* ---- nini 换信道跟随：端口（自研轻量切换，不调用上游重定向/搜索流程） ---- */
+
+/* 轻量切换（研究/自适应换信道研究报告.md §4.1 的 PTX 序列）：持射频锁 → 等空闲 →
+ * 让出 raw RX → flush → 设频。不整模块重初始化，也不清时间同步：receiver 的网络
+ * 时钟跨信道连续，距上个 PONG 才约 2 秒，在 10 秒外推上限内；切后首个 PONG 照常
+ * 更新滤波。由连接线程（射频 TX 拥有者）调用；射频忙返回 -EBUSY，下个节拍重试。 */
+static int nini_follow_retune(uint8_t target)
+{
+	int err = -EBUSY;
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	bool raw_quiesced = false;
+	if (esb_is_idle() && esb_raw_rx_quiesce() == 0) {
+		raw_quiesced = true;
+		drop_failed_tx_payload_if_pending();
+		esb_flush_tx();
+		esb_flush_rx();
+		err = esb_set_rf_channel(target);
+		if (err == 0) {
+			radio_channel = target;
+			ping_pending = false;
+			esb_presence_reset();
+		}
+	}
+	if (raw_quiesced) {
+		esb_raw_rx_resume();
+	}
+	k_mutex_unlock(&esb_radio_lock);
+	if (err == 0) {
+		connection_request_ping_resync();
+	}
+	return err;
+}
+
+/* 确认后才持久化：目标等于默认信道时写 DEFAULT（清掉持久化覆盖）。 */
+static int nini_follow_persist(uint8_t target)
+{
+	uint8_t stored = target == RADIO_RF_CHANNEL ? ESB_RF_CHANNEL_DEFAULT
+						   : esb_rf_channel_encode(target);
+	if (retained->rf_channel == stored) {
+		return 0;
+	}
+	return sys_write(RF_CHANNEL_ID, &retained->rf_channel, &stored, sizeof(stored));
+}
+
+static void nini_follow_notify_success(void)
+{
+	/* NINI 灯语下 LED_SUCCESS = 全彩闪 1.2s（换信道成功确认）。 */
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), LED_SUCCESS);
+}
+#endif
+
+/* 串口 channel / clearchannel：手动换台 = 立即轻量切换（射频忙则短暂重试）
+ * + 写 NVS + 确认灯。非 nini 板返回 -ENOTSUP（调用方仍走上游路径）。 */
+int nini_follow_manual_switch(uint8_t channel, bool persist)
+{
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	if (channel > 100) {
+		return -EINVAL;
+	}
+	int err = -EBUSY;
+	for (unsigned attempt = 0; attempt < 20 && err != 0; attempt++) {
+		err = nini_follow_retune(channel);
+		if (err) {
+			k_msleep(10);
+		}
+	}
+	if (err) {
+		return err;
+	}
+	err = persist ? nini_follow_persist(channel) : 0;
+	nini_follow_notify_success();
+	return err;
+#else
+	ARG_UNUSED(channel);
+	ARG_UNUSED(persist);
+	return -ENOTSUP;
+#endif
 }
 
 bool esb_ready(void)
@@ -4901,7 +5042,18 @@ static void esb_thread(void)
 #endif
 				else if (executing_command == ESB_PONG_FLAG_SET_CHANNEL) executing_channel_value = received_channel_value;
 				irq_unlock(key);
-				int err = esb_remote_command_execute(executing_command);
+				int err;
+#if CONFIG_NINI_CHANNEL_FOLLOW
+				/* nini armed-follow：换信道命令的目标已由 PONG 钩子记下，这里只按
+				 * 「已受理」回显，不执行上游的立即切换；receiver 静默后由
+				 * esb_channel_search_poll 开头的节拍执行自研轻量切换。 */
+				if ((executing_command == ESB_PONG_FLAG_SET_CHANNEL
+				     || executing_command == ESB_PONG_FLAG_CLEAR_CHANNEL)
+				    && nini_follow_intercept(&nini_follow, k_uptime_get())) {
+					err = 0;
+				} else
+#endif
+				err = esb_remote_command_execute(executing_command);
 				key = irq_lock();
 				if (executing_generation == remote_command_generation) {
 					/* A refused collection start or TDMA off is final for this request.

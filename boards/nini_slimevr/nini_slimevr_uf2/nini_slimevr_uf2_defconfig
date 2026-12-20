@@ -43,6 +43,9 @@ CONFIG_LED_NETWORK_SYNC=y
 # LED 线程栈 512→768（2026-12-18）：P2c 双轨写 + 网络相位抬高 worker 最深路径，
 # 512B + HW_STACK_PROTECTION 疑为 v32 随机 fatal→永久 DFU 的根因（-fstack-usage 复核）。
 CONFIG_LED_THREAD_STACK_SIZE=768
+# nini Phase 3 / H1a：换信道跟随（armed-follow）——收到通告只记目标，receiver 静默后自研轻量切换；
+# 替换上游 channel_control 立即换台路径（仅本板开启）。
+CONFIG_NINI_CHANNEL_FOLLOW=y
 
 #generate for adafruit uf2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y

@@ -946,3 +946,18 @@ config NINI_LED_DAILY
         LED engine: runtime ledbright/ledmap prefs, rest dimming, nini styles
         and the SW0 ladder. Off by default: upstream boards keep identical
         behavior.
+
+# nini：换信道跟随（armed-follow，Phase 3 / H1a）。默认 n——其它板保持上游
+# 「收到换信道命令立即整模块重初始化并切走」的行为；仅 5883 板 defconfig 置 y。
+config NINI_CHANNEL_FOLLOW
+    bool "nini channel follow (armed soft channel migration)"
+    default n
+    help
+        NiNi_Slime_5883: a receiver-announced channel change is armed
+        instead of executed immediately. The tracker keeps working on the
+        current channel until the receiver goes silent, then performs its
+        own lightweight retune to the announced target (wait idle, quiesce
+        raw RX, flush, set channel, immediate PING) and persists the channel
+        only after a valid PONG confirms it. Replaces the upstream
+        channel_control path (immediate esb_reinitialize) on this board.
+        Off by default: other boards keep the upstream behavior.

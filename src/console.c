@@ -25,7 +25,10 @@
 #include "connection/esb.h"
 #include "connection/connection.h"
 #include "connection/relay.h"
+#if !CONFIG_NINI_CHANNEL_FOLLOW
+/* nini 板的换台走 nini_follow（esb.h 的 nini_follow_manual_switch），不编上游实现。 */
 #include "connection/channel_control.h"
+#endif
 #include "connection/tdma.h"
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 #include "connection/radio_capture.h"
@@ -2464,6 +2467,16 @@ static void console_cmd_channel(size_t argc, char **argv)
 		printk("Invalid channel. Must be a number between 0 and 100.\n");
 		console_reject();
 	} else {
+#if CONFIG_NINI_CHANNEL_FOLLOW
+		/* nini：手动换台 = 轻量切换（不整模块重初始化）+ 写 NVS + 全彩确认灯。 */
+		int err = nini_follow_manual_switch((uint8_t)channel, true);
+		if (err) {
+			printk("Error: channel switch failed: %d (radio busy or raw capture active; retry)\n", err);
+		} else {
+			printk("RF channel saved to NVS: %d\n", (int)channel);
+			printk("Switched to channel %d (lightweight retune)\n", (int)channel);
+		}
+#else
 		int err = channel_control_set((int)channel);
 		if (err) {
 			printk("Error: Channel update failed: %d (RAM/radio may already be updated).\n", err);
@@ -2471,6 +2484,7 @@ static void console_cmd_channel(size_t argc, char **argv)
 			printk("RF channel saved to NVS: %d\n", (int)channel);
 			printk("ESB reinitialized with channel %d\n", (int)channel);
 		}
+#endif
 	}
 }
 
@@ -2479,12 +2493,21 @@ static void console_cmd_clearchannel(size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 	printk("Clearing RF channel setting (restore default)\n");
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	int err = nini_follow_manual_switch(CONFIG_RADIO_RF_CHANNEL, true);
+	if (err) {
+		printk("Error: channel switch failed: %d (radio busy or raw capture active; retry)\n", err);
+	} else {
+		printk("Switched to default channel %d (lightweight retune)\n", CONFIG_RADIO_RF_CHANNEL);
+	}
+#else
 	int err = channel_control_reset();
 	if (err) {
 		printk("Error: Channel reset failed: %d (RAM/radio may already be updated).\n", err);
 	} else {
 		printk("ESB reinitialized with default channel\n");
 	}
+#endif
 }
 
 static void console_cmd_radio(size_t argc, char **argv)
