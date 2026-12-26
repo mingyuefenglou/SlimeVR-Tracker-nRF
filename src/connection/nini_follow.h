@@ -1,27 +1,13 @@
 /*
- * nini_follow.h — NiNi_Slime_5883 换信道跟随（armed-follow）纯逻辑。
+ * nini_follow — NiNi_Slime_5883 换信道跟随（armed-follow）纯逻辑。
  *
- * 背景：上游 tracker 收到 receiver 的换信道通告（PONG 带 SET_CHANNEL /
- * CLEAR_CHANNEL）后约 100ms 就整模块重初始化并切走，而 receiver 要等 3 秒
- * 通告窗口结束才切 → tracker 提前离开，约 3–4 秒收不到数据。
+ * ESB 事件回调在 ISR 上下文运行。ISR 只把已经准入的 own PONG、SET/CLEAR
+ * 通告以及真实 own PING 超时放进固定深度队列；connection 线程独占下面的
+ * 状态机，并在持有 esb_radio_lock 时执行射频、NVS 与 LED 动作。
  *
- * 我方做法（Phase 3 / H1a，研究/自适应换信道_融合优化方案.md §5.5）：
- *   IDLE   ──通告 PONG──▶ ARMED（只记目标；每条通告刷新时间戳；照常收发）
- *   ARMED  ──receiver 静默（连续 N 个 PING 无应答，且距最后通告 ≥ QUIET）──▶ 申请切换
- *   ARMED  ──超过 ARMED_MS 没动静──▶ 过期（调用方清掉）
- *   切换成功──▶ PROBING ──合法 PONG──▶ CONFIRMED（中断侧只改状态）
- *   CONFIRMED ──连接线程 nini_follow_finish()──▶ 写 NVS + 确认灯 + 清状态
- *   PROBING ──PROBE_MS 内无合法 PONG──▶ 超时（调用方清掉，既有失锁搜索兜底）
- *
- * 上下文约束（v37 修复）：nini_follow_announce() / nini_follow_confirm() 在 ESB
- * 事件中断（PONG 处理）里调用，**只许纯内存写**——不得落盘、加锁、打日志；
- * 落盘 / 确认灯 / 日志由连接线程（nini_follow_retune 的同一调用方）通过
- * nini_follow_finish() 收尾。H1a 的 v36 曾在这里调 sys_write()（NVS 写 + 互斥锁），
- * 在 2048B 中断栈上爆栈进 DFU。
- *
- * 本文件只有状态与判定（static inline、入参显式、无硬件依赖），可直接在 host
- * 上编译测试；射频动作（等空闲 → 让出 raw RX → flush → 设频 → 立即 PING）与
- * NVS/LED 由 esb.c 里的端口函数执行。
+ * 队列/状态机均不依赖 Zephyr，host 测试直接编译 nini_follow.c。队列函数
+ * 名中的 locked 表示调用方负责用短 irq_lock（或 ISR 上下文）串行化。
+ * 本文件绝不调用日志、mutex、NVS、LED、射频或等待原语。
  */
 #ifndef CONNECTION_NINI_FOLLOW_H
 #define CONNECTION_NINI_FOLLOW_H
@@ -33,139 +19,107 @@
 extern "C" {
 #endif
 
-/* 连续无应答的 PING 数（PING 周期 997ms，2 个 ≈ 2 秒）。 */
-#define NINI_FOLLOW_MISSED_PONGS 2U
-/* 最后一次听到通告后至少静默这么久，防止通告期间偶发丢 PONG 造成提前切换。 */
+#define NINI_FOLLOW_EVENT_DEPTH 4U
+
+/* 连续两个真实 own PING 超时；最后一个通告后还要静默这么久。 */
+#define NINI_FOLLOW_MISSED_PINGS 2U
 #define NINI_FOLLOW_QUIET_MS 1500
-/* 从首次通告算起的 armed 有效期。 */
+/* receiver 的 3 秒通告由 100ms housekeeping 提交，留 200ms 余量防提前切。 */
+#define NINI_FOLLOW_COMMIT_MS 3200
 #define NINI_FOLLOW_ARMED_MS 10000
-/* 轻量切换后等待合法 PONG 的期限。 */
 #define NINI_FOLLOW_PROBE_MS 3000
+#define NINI_FOLLOW_PERSIST_ATTEMPTS 3U
+#define NINI_FOLLOW_RETRY_1_MS 250
+#define NINI_FOLLOW_RETRY_2_MS 1000
+
+enum nini_follow_event_kind {
+	NINI_FOLLOW_EV_PONG,
+	NINI_FOLLOW_EV_SET,
+	NINI_FOLLOW_EV_CLEAR,
+	NINI_FOLLOW_EV_PING_MISS,
+};
+
+struct nini_follow_event {
+	int64_t at_ms;
+	uint32_t epoch;
+	uint8_t kind;
+	uint8_t target;
+	uint8_t stored;
+	uint8_t channel;
+};
+
+struct nini_follow_queue {
+	struct nini_follow_event events[NINI_FOLLOW_EVENT_DEPTH];
+	uint32_t epoch;
+	uint8_t head;
+	uint8_t count;
+	bool overflow;
+};
+
+void nini_follow_queue_init_locked(struct nini_follow_queue *q);
+/* 清掉旧事件并换代；返回新 epoch。 */
+uint32_t nini_follow_queue_invalidate_locked(struct nini_follow_queue *q);
+bool nini_follow_queue_push_locked(struct nini_follow_queue *q, uint8_t kind,
+				   uint8_t target, uint8_t stored, uint8_t channel,
+				   int64_t at_ms);
+bool nini_follow_queue_pop_locked(struct nini_follow_queue *q,
+				  struct nini_follow_event *event);
 
 enum nini_follow_state {
 	NINI_FOLLOW_IDLE,
 	NINI_FOLLOW_ARMED,
+	NINI_FOLLOW_RETUNING,
 	NINI_FOLLOW_PROBING,
 	NINI_FOLLOW_CONFIRMED,
 };
 
 struct nini_follow {
 	enum nini_follow_state state;
+	uint32_t epoch;
 	uint8_t target;
+	uint8_t stored;
+	uint8_t old_channel;
+	uint32_t missed_pings;
 	int64_t armed_ms;
 	int64_t last_announce_ms;
 	int64_t switched_ms;
+	uint8_t persist_attempts;
+	int64_t persist_retry_ms;
+	bool pending_valid;
+	struct nini_follow_event pending;
 };
 
-static inline void nini_follow_init(struct nini_follow *f)
-{
-	*f = (struct nini_follow){0};
-}
+enum nini_follow_action {
+	NINI_FOLLOW_ACTION_NONE,
+	NINI_FOLLOW_ACTION_RETUNE,
+	NINI_FOLLOW_ACTION_PERSIST,
+	NINI_FOLLOW_ACTION_FALLBACK,
+};
 
-static inline void nini_follow_consume(struct nini_follow *f)
-{
-	f->state = NINI_FOLLOW_IDLE;
-	f->target = 0;
-	f->armed_ms = 0;
-	f->last_announce_ms = 0;
-	f->switched_ms = 0;
-}
+enum nini_follow_persist_result {
+	NINI_FOLLOW_PERSIST_INVALID,
+	NINI_FOLLOW_PERSIST_RETRY,
+	NINI_FOLLOW_PERSIST_SUCCESS,
+	NINI_FOLLOW_PERSIST_FAILED,
+};
 
-static inline uint8_t nini_follow_target(const struct nini_follow *f)
-{
-	return f->target;
-}
-
-/* armed 窗口内（从首次通告起 ARMED_MS）。时间为单调毫秒，now 不会早于 armed_ms。 */
-static inline bool nini_follow_armed_within(const struct nini_follow *f, int64_t now)
-{
-	return f->state != NINI_FOLLOW_IDLE && now >= f->armed_ms &&
-	       now - f->armed_ms <= NINI_FOLLOW_ARMED_MS;
-}
-
-/* 超过 armed 窗口（ARMED 与 PROBING 都适用）。 */
-static inline bool nini_follow_expired(const struct nini_follow *f, int64_t now)
-{
-	return f->state != NINI_FOLLOW_IDLE && now >= f->armed_ms &&
-	       now - f->armed_ms > NINI_FOLLOW_ARMED_MS;
-}
-
-/* 收到换信道通告：记目标并刷新时间戳。target > 100 → false（不 arm，交回上游处理）。
- * 同一目标的重复通告只刷新 last_announce；目标变了或之前不在 ARMED → 重新起算 armed_ms。 */
-static inline bool nini_follow_announce(struct nini_follow *f, uint32_t target, int64_t now)
-{
-	if (target > 100) {
-		return false;
-	}
-	if (f->state != NINI_FOLLOW_ARMED || f->target != (uint8_t)target) {
-		f->armed_ms = now;
-	}
-	f->state = NINI_FOLLOW_ARMED;
-	f->target = (uint8_t)target;
-	f->last_announce_ms = now;
-	return true;
-}
-
-/* 命令执行点调用：已 armed 且未过期 → 拦截上游的立即执行（调用方按已受理回显）。 */
-static inline bool nini_follow_intercept(const struct nini_follow *f, int64_t now)
-{
-	return f->state == NINI_FOLLOW_ARMED && nini_follow_armed_within(f, now);
-}
-
-/* 节拍判定：receiver 已静默，该切换了。 */
-static inline bool nini_follow_wants_switch(const struct nini_follow *f, uint32_t ping_failures,
-					    int64_t now, bool blocked)
-{
-	if (f->state != NINI_FOLLOW_ARMED || blocked || ping_failures < NINI_FOLLOW_MISSED_PONGS) {
-		return false;
-	}
-	if (!nini_follow_armed_within(f, now)) {
-		return false;
-	}
-	return now >= f->last_announce_ms && now - f->last_announce_ms >= NINI_FOLLOW_QUIET_MS;
-}
-
-/* 轻量切换成功后调用。 */
-static inline bool nini_follow_mark_switched(struct nini_follow *f, int64_t now)
-{
-	if (f->state != NINI_FOLLOW_ARMED) {
-		return false;
-	}
-	f->state = NINI_FOLLOW_PROBING;
-	f->switched_ms = now;
-	return true;
-}
-
-/* 合法的 PONG 到达（ESB 事件中断里调用，只改状态、不许任何副作用）：
- * PROBING → CONFIRMED。落盘 / 确认灯 / 日志由连接线程 nini_follow_finish() 收尾。 */
-static inline bool nini_follow_confirm(struct nini_follow *f)
-{
-	if (f->state != NINI_FOLLOW_PROBING) {
-		return false;
-	}
-	f->state = NINI_FOLLOW_CONFIRMED;
-	return true;
-}
-
-/* 连接线程收尾：取回已确认的目标并清状态（只生效一次），调用方随后写 NVS + 确认灯。 */
-static inline bool nini_follow_finish(struct nini_follow *f, uint8_t *target)
-{
-	if (f->state != NINI_FOLLOW_CONFIRMED) {
-		return false;
-	}
-	if (target) {
-		*target = f->target;
-	}
-	nini_follow_consume(f);
-	return true;
-}
-
-/* 切换后 PROBE_MS 内没有合法 PONG（仅 PROBING；CONFIRMED 等线程收尾，不受此限）。 */
-static inline bool nini_follow_timed_out(const struct nini_follow *f, int64_t now)
-{
-	return f->state == NINI_FOLLOW_PROBING && now >= f->switched_ms &&
-	       now - f->switched_ms > NINI_FOLLOW_PROBE_MS;
-}
+void nini_follow_init(struct nini_follow *f, uint32_t epoch);
+/* 消费一个同代事件；RETUNING 中到来的旧信道事件会先把操作退回 ARMED，
+ * 让 RF 前的最终复核重新判断，绝不沿用旧 target/静默快照。 */
+void nini_follow_handle_event(struct nini_follow *f,
+			      const struct nini_follow_event *event);
+/* 返回本轮唯一动作，action_channel 分别为 target 或失败前的 old_channel。 */
+enum nini_follow_action nini_follow_next_action(struct nini_follow *f, int64_t now,
+						uint8_t current_channel, bool blocked,
+						uint8_t *action_channel);
+/* 只有同一代的 RETUNING 才能完成；成功后才以当前时间启动完整 PROBE。 */
+bool nini_follow_retune_done(struct nini_follow *f, bool success,
+			     uint8_t actual_channel, int64_t now);
+/* 每次调用对应一次真实 sys_write 结果；成功后/最终失败后可提升 pending 通告。 */
+enum nini_follow_persist_result nini_follow_persist_done(struct nini_follow *f,
+							 bool success, int64_t now);
+/* 清状态与 pending，返回此前状态；调用方据此决定是否需要 RF 回退。 */
+enum nini_follow_state nini_follow_reset(struct nini_follow *f, uint32_t epoch);
 
 #ifdef __cplusplus
 }

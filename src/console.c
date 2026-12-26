@@ -2468,10 +2468,15 @@ static void console_cmd_channel(size_t argc, char **argv)
 		console_reject();
 	} else {
 #if CONFIG_NINI_CHANNEL_FOLLOW
-		/* nini：手动换台 = 轻量切换（不整模块重初始化）+ 写 NVS + 全彩确认灯。 */
+		/* nini：手动换台 = 轻量切换（不整模块重初始化）+ 写 NVS + 全彩确认灯。
+		 * 自动 follow 活动期由 RF/NVS 仲裁器明确拒绝，稍后可重试。 */
 		int err = nini_follow_manual_switch((uint8_t)channel, true);
-		if (err) {
-			printk("Error: channel switch failed: %d (radio busy or raw capture active; retry)\n", err);
+		if (err == -EBUSY) {
+			printk("Channel busy; retry after follow/proof finishes.\n");
+			console_reject();
+		} else if (err) {
+			printk("Error: channel switch failed: %d (radio busy or unavailable)\n", err);
+			console_reject();
 		} else {
 			printk("RF channel saved to NVS: %d\n", (int)channel);
 			printk("Switched to channel %d (lightweight retune)\n", (int)channel);
@@ -2494,9 +2499,13 @@ static void console_cmd_clearchannel(size_t argc, char **argv)
 	ARG_UNUSED(argv);
 	printk("Clearing RF channel setting (restore default)\n");
 #if CONFIG_NINI_CHANNEL_FOLLOW
-	int err = nini_follow_manual_switch(CONFIG_RADIO_RF_CHANNEL, true);
-	if (err) {
-		printk("Error: channel switch failed: %d (radio busy or raw capture active; retry)\n", err);
+	int err = nini_follow_manual_clear(true);
+	if (err == -EBUSY) {
+		printk("Channel busy; retry after follow/proof finishes.\n");
+		console_reject();
+	} else if (err) {
+		printk("Error: default channel restore failed: %d (radio busy or unavailable)\n", err);
+		console_reject();
 	} else {
 		printk("Switched to default channel %d (lightweight retune)\n", CONFIG_RADIO_RF_CHANNEL);
 	}

@@ -297,12 +297,30 @@ static int64_t remote_command_receive_time = 0;
 static uint32_t received_channel_value = 0; // Store channel value from PONG data[8-11]
 static uint32_t executing_channel_value;
 #if CONFIG_NINI_CHANNEL_FOLLOW
-/* nini armed-follow 状态：收到通告只记目标；receiver 静默后自研轻量切换；
- * 合法 PONG 在中断里只标确认，写 NVS 并播全彩归连接线程。见 nini_follow.h。 */
+/* nini armed-follow：ISR 只向队列报告 PONG/通告/PING_MISS；connection 线程
+ * 独占状态机，并在 esb_radio_lock 内执行 RF/NVS 事务。见 nini_follow.h。 */
 static struct nini_follow nini_follow;
-static int nini_follow_retune(uint8_t target);
-static int nini_follow_persist(uint8_t target);
-static void nini_follow_notify_success(void);
+static struct nini_follow_queue nini_follow_queue;
+static bool nini_follow_poll(bool blocked);
+static int nini_follow_radio_retune_locked(uint8_t target, bool follow_final);
+static int nini_follow_persist(uint8_t target, uint8_t stored);
+
+static void nini_follow_event_push_at(uint8_t kind, uint8_t target, uint8_t stored,
+				      uint8_t channel, int64_t at_ms)
+{
+	unsigned key = irq_lock();
+	(void)nini_follow_queue_push_locked(&nini_follow_queue, kind, target, stored,
+					    channel, at_ms);
+	irq_unlock(key);
+}
+
+/* 可从 ISR 或任意线程调用：只作废旧事件，状态由 connection 线程下一轮清理。 */
+static void nini_follow_invalidate(void)
+{
+	unsigned key = irq_lock();
+	(void)nini_follow_queue_invalidate_locked(&nini_follow_queue);
+	irq_unlock(key);
+}
 #endif
 static uint32_t received_test_rate_tps = 0; // Optional target TPS riding on TEST_MODE_ON (data[8-9])
 #if CONFIG_CONNECTION_RAW_COLLECTION
@@ -890,7 +908,10 @@ static const struct esb_remote_cmd esb_remote_cmds[] = {
 	{ESB_PONG_FLAG_CLEAR, "CLEAR", esb_remote_cmd_clear},
 	{ESB_PONG_FLAG_DFU, "DFU", esb_remote_cmd_dfu},
 	{ESB_PONG_FLAG_DFU_OTA, "DFU_OTA", esb_remote_cmd_dfu_ota},
-#if !CONFIG_NINI_CHANNEL_FOLLOW
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	{ESB_PONG_FLAG_SET_CHANNEL, "SET_CHANNEL", NULL},
+	{ESB_PONG_FLAG_CLEAR_CHANNEL, "CLEAR_CHANNEL", NULL},
+#else
 	{ESB_PONG_FLAG_SET_CHANNEL, "SET_CHANNEL", esb_remote_cmd_set_channel},
 	{ESB_PONG_FLAG_CLEAR_CHANNEL, "CLEAR_CHANNEL", esb_remote_cmd_clear_channel},
 #endif
@@ -1298,6 +1319,9 @@ static void esb_presence_reset(void);
  * old clock and announcements cannot survive into the new channel proof. */
 static void esb_reset_receiver(void)
 {
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	nini_follow_invalidate();
+#endif
 	channel_wait_normal = true;
 	atomic_set(&channel_found, false);
 	atomic_set(&channel_heard, false);
@@ -1317,6 +1341,9 @@ static void esb_reset_receiver(void)
  * channel without discarding same-channel proof or pairing state. */
 void esb_on_lfclk_switched(void)
 {
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	nini_follow_invalidate();
+#endif
 	unsigned key = irq_lock();
 	if (!esb_initialized || radio_user_disabled || esb_conn_state == ESB_ST_PAIRING) {
 		irq_unlock(key);
@@ -1879,6 +1906,12 @@ static void esb_ping_timeout(int64_t now)
 	if (ping_pending && now >= ping_send_time
 	    && now - ping_send_time > (get_ping_interval_ms() - 100)) {
 		ping_pending = false;
+#if CONFIG_NINI_CHANNEL_FOLLOW
+		/* follow 专用、与 relay holdover 无关的真实 own PING 超时。
+		 * 与 PONG 在同一 IRQ 顺序模型里入队；不改既有 ping_failures。 */
+		(void)nini_follow_queue_push_locked(&nini_follow_queue, NINI_FOLLOW_EV_PING_MISS,
+						    0, 0, radio_channel, now);
+#endif
 		ping_success_streak = 0;
 		/* While peers relay our data and the receiver is audible, a lost own
 		 * PING is not a lost connection: never escalate toward shutdown. */
@@ -1976,6 +2009,25 @@ static void esb_receive_pong(const struct esb_payload *payload)
 		receiver_heard_seen = true;
 		own_pong_length = (uint8_t)payload->length;
 		atomic_set(&channel_heard, true);
+#if CONFIG_NINI_CHANNEL_FOLLOW
+		/* 统一准入后立即向 follow 队列报告事实，覆盖后面的 CHANNEL_CONFIRM、
+		 * TDMA 和命令提前 return。ISR 不改状态机、不记日志、不落盘。
+		 * 若后面检出 receiver restart，esb_reset_receiver 会换代撤回此事件。 */
+		if (pong_flags == ESB_PONG_FLAG_SET_CHANNEL) {
+			uint32_t target = sys_get_be32(&payload->data[8]);
+			if (target <= 100) {
+				nini_follow_event_push_at(NINI_FOLLOW_EV_SET, (uint8_t)target,
+					esb_rf_channel_encode((uint8_t)target), radio_channel,
+					own_pong_time);
+			}
+		} else if (pong_flags == ESB_PONG_FLAG_CLEAR_CHANNEL) {
+			nini_follow_event_push_at(NINI_FOLLOW_EV_CLEAR, RADIO_RF_CHANNEL,
+				ESB_RF_CHANNEL_DEFAULT, radio_channel, own_pong_time);
+		} else {
+			nini_follow_event_push_at(NINI_FOLLOW_EV_PONG, 0, 0, radio_channel,
+				own_pong_time);
+		}
+#endif
 		uint8_t rx_ctr = payload->data[2];
 		// set ping valid first
 		if (tdma_profile_get()) {
@@ -2308,21 +2360,6 @@ static void esb_receive_pong(const struct esb_payload *payload)
 				}
 			}
 		}
-
-#if CONFIG_NINI_CHANNEL_FOLLOW
-		/* nini armed-follow（主路径，只对已准入的 PONG 执行——必须在这里而不是下面的
-		 * 「非 NORMAL 命令」分支：切换后的确认 PONG 是 NORMAL 类型）：
-		 * ① 换信道通告只记目标并刷新时间戳，不立即切换——通告期间照常收发；
-		 * ② 轻量切换后收到的首个合法 PONG = 确认：这里只改状态。本函数在 ESB 事件
-		 *    中断里跑（2048B 中断栈），只许纯内存写——写 NVS + 全彩确认灯由连接
-		 *    线程 poll 的 nini_follow_finish() 收尾（v36 在此直接 sys_write 爆栈进 DFU）。 */
-		if (pong_flags == ESB_PONG_FLAG_SET_CHANNEL) {
-			(void)nini_follow_announce(&nini_follow, sys_get_be32(&payload->data[8]), k_uptime_get());
-		} else if (pong_flags == ESB_PONG_FLAG_CLEAR_CHANNEL) {
-			(void)nini_follow_announce(&nini_follow, RADIO_RF_CHANNEL, k_uptime_get());
-		}
-		(void)nini_follow_confirm(&nini_follow);
-#endif
 
 		if (pong_flags == ESB_PONG_FLAG_WOM_CONTROL) {
 #if CONFIG_CONNECTION_RAW_COLLECTION
@@ -3191,6 +3228,9 @@ static void esb_presence_reset(void)
 int esb_initialize(bool tx)
 {
 	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	nini_follow_invalidate();
+#endif
 	if (esb_raw_rx_quiesce()) {
 		k_mutex_unlock(&esb_radio_lock);
 		return -ETIMEDOUT;
@@ -3308,6 +3348,9 @@ int esb_initialize(bool tx)
 void esb_deinitialize(void)
 {
 	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	nini_follow_invalidate();
+#endif
 	if (esb_raw_rx_quiesce()) {
 		k_mutex_unlock(&esb_radio_lock);
 		return;
@@ -4382,39 +4425,214 @@ int esb_write_relay(void)
 	return err;
 }
 
+#if CONFIG_NINI_CHANNEL_FOLLOW
+static bool nini_follow_hard_blocked(void)
+{
+	return !esb_initialized || radio_user_disabled || esb_conn_state == ESB_ST_PAIRING
+		|| pair_provisional || tdma_profile_get() || esb_ota_is_active()
+		|| connection_get_data_collection() || connection_get_data_collection_batch();
+}
+
+static bool nini_follow_external_rf(void)
+{
+	if (atomic_get(&channel_redirect_pending)) {
+		return true;
+	}
+	/* CONFIRMED 已有目标物理证明，通用搜索可并行恢复 NORMAL，但不能仅因
+	 * search 活动就取消 NVS 重试；若搜索搬走信道，写前 current==target 会拒绝。 */
+	return channel_search && nini_follow.state != NINI_FOLLOW_CONFIRMED;
+}
+
+/* 调用方持 esb_radio_lock。逐条复制出队列后再运行纯状态机，缩短 IRQ 临界区。 */
+static void nini_follow_drain(void)
+{
+	for (;;) {
+		struct nini_follow_event event;
+		unsigned key = irq_lock();
+		bool present = nini_follow_queue_pop_locked(&nini_follow_queue, &event);
+		irq_unlock(key);
+		if (!present) {
+			break;
+		}
+		nini_follow_handle_event(&nini_follow, &event);
+	}
+}
+
+/* PROBE 失败/已切后的队列溢出：旧信道只回一次，随后当拍交回通用搜索。 */
+static void nini_follow_fallback_locked(uint8_t old_channel)
+{
+	LOG_WRN("nini: follow failed; retry old channel %u", old_channel);
+	(void)nini_follow_radio_retune_locked(old_channel, false);
+	unsigned key = irq_lock();
+	channel_search = false;
+	channel_wait_normal = true;
+	atomic_set(&channel_found, false);
+	atomic_set(&channel_heard, false);
+	ping_pending = false;
+	irq_unlock(key);
+	connection_request_ping_resync();
+}
+
+static bool nini_follow_poll(bool blocked)
+{
+	bool owns_iteration = false;
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+
+	bool hard_blocked = nini_follow_hard_blocked();
+	bool external_rf = nini_follow_external_rf();
+	unsigned key = irq_lock();
+	bool overflow = nini_follow_queue.overflow;
+	uint32_t epoch = nini_follow_queue.epoch;
+	if (overflow || hard_blocked || external_rf) {
+		epoch = nini_follow_queue_invalidate_locked(&nini_follow_queue);
+	}
+	irq_unlock(key);
+
+	if (nini_follow.epoch != epoch) {
+		uint8_t old_channel = nini_follow.old_channel;
+		enum nini_follow_state previous = nini_follow_reset(&nini_follow, epoch);
+		if (previous == NINI_FOLLOW_PROBING) {
+			if (overflow) {
+				nini_follow_fallback_locked(old_channel);
+			} else {
+				/* 生命周期/外部搜索已有自己的恢复路径；只保证数据停住。 */
+				channel_wait_normal = true;
+			}
+		}
+	}
+
+	if (!hard_blocked && !external_rf && !overflow) {
+		nini_follow_drain();
+		/* drain 途中也可能发生生命周期换代/溢出。CONFIRMED 写 NVS 前必须
+		 * 再核对，而不是等写完后才发现旧事务。 */
+		key = irq_lock();
+		bool overflow_after_drain = nini_follow_queue.overflow;
+		if (overflow_after_drain) {
+			epoch = nini_follow_queue_invalidate_locked(&nini_follow_queue);
+		} else {
+			epoch = nini_follow_queue.epoch;
+		}
+		irq_unlock(key);
+		if (nini_follow.epoch != epoch) {
+			uint8_t old_channel = nini_follow.old_channel;
+			enum nini_follow_state previous = nini_follow_reset(&nini_follow, epoch);
+			if (previous == NINI_FOLLOW_PROBING && overflow_after_drain) {
+				nini_follow_fallback_locked(old_channel);
+			}
+			k_mutex_unlock(&esb_radio_lock);
+			return false;
+		}
+		blocked = blocked || atomic_get(&ota_rx_head) != atomic_get(&ota_rx_tail);
+		int64_t now = k_uptime_get();
+		uint8_t action_channel = 0;
+		enum nini_follow_action action = nini_follow_next_action(&nini_follow, now,
+			radio_channel, blocked, &action_channel);
+
+		if (action == NINI_FOLLOW_ACTION_RETUNE) {
+			/* 射频等待前的第二次事实同步：fresh PONG、换代或新通告都会
+			 * 使旧 wants-switch 失效，绝不沿用旧 target/静默快照。 */
+			nini_follow_drain();
+			hard_blocked = nini_follow_hard_blocked();
+			external_rf = nini_follow_external_rf();
+			key = irq_lock();
+			overflow = nini_follow_queue.overflow;
+			if (overflow || hard_blocked || external_rf) {
+				epoch = nini_follow_queue_invalidate_locked(&nini_follow_queue);
+			} else {
+				epoch = nini_follow_queue.epoch;
+			}
+			irq_unlock(key);
+			if (nini_follow.epoch != epoch) {
+				(void)nini_follow_reset(&nini_follow, epoch);
+				action = NINI_FOLLOW_ACTION_NONE;
+			} else if (nini_follow.state == NINI_FOLLOW_ARMED) {
+				action = nini_follow_next_action(&nini_follow, k_uptime_get(),
+					radio_channel, blocked, &action_channel);
+			}
+
+			if (action == NINI_FOLLOW_ACTION_RETUNE) {
+				uint8_t old_channel = nini_follow.old_channel;
+				int err = nini_follow_radio_retune_locked(action_channel, true);
+				int64_t completed = k_uptime_get();
+				key = irq_lock();
+				if (nini_follow_queue.overflow) {
+					(void)nini_follow_queue_invalidate_locked(&nini_follow_queue);
+				}
+				epoch = nini_follow_queue.epoch;
+				irq_unlock(key);
+				if (nini_follow.epoch != epoch) {
+					(void)nini_follow_reset(&nini_follow, epoch);
+					if (err == 0) {
+						nini_follow_fallback_locked(old_channel);
+					}
+				} else if (nini_follow_retune_done(&nini_follow, err == 0,
+								   radio_channel, completed)) {
+					LOG_INF("nini: switched to channel %u", radio_channel);
+					connection_request_ping_resync();
+				}
+			}
+		} else if (action == NINI_FOLLOW_ACTION_PERSIST) {
+			uint8_t stored = nini_follow.stored;
+			int err = nini_follow_persist(action_channel, stored);
+			key = irq_lock();
+			if (nini_follow_queue.overflow) {
+				(void)nini_follow_queue_invalidate_locked(&nini_follow_queue);
+			}
+			epoch = nini_follow_queue.epoch;
+			irq_unlock(key);
+			if (nini_follow.epoch != epoch || radio_channel != action_channel
+			    || nini_follow_hard_blocked() || nini_follow_external_rf()) {
+				/* 已开始的写无法倒带；记录错误但不把失效事务播成成功。 */
+				(void)nini_follow_reset(&nini_follow, epoch);
+				if (err) {
+					LOG_WRN("nini: follow invalidated after NVS write: %d", err);
+				}
+			} else {
+				enum nini_follow_persist_result result =
+					nini_follow_persist_done(&nini_follow, err == 0, now);
+				switch (result) {
+				case NINI_FOLLOW_PERSIST_RETRY:
+					LOG_WRN("nini: channel %u NVS error %d, attempt %u",
+						action_channel, err, nini_follow.persist_attempts);
+					if (nini_follow.persist_attempts == 1) {
+						led_request_event(LED_OWNER_RADIO, led_request_id(),
+							led_event_id(), LED_PARTIAL);
+					}
+					break;
+				case NINI_FOLLOW_PERSIST_SUCCESS:
+					LOG_INF("nini: channel %u confirmed and saved", action_channel);
+					led_request_event(LED_OWNER_RADIO, led_request_id(),
+						led_event_id(), LED_SUCCESS);
+					break;
+				case NINI_FOLLOW_PERSIST_FAILED:
+					LOG_ERR("nini: channel %u NVS failed: %d", action_channel, err);
+					led_request_event(LED_OWNER_RADIO, led_request_id(),
+						led_event_id(), LED_FAILED);
+					break;
+				default:
+					break;
+				}
+			}
+		} else if (action == NINI_FOLLOW_ACTION_FALLBACK) {
+			nini_follow_fallback_locked(action_channel);
+		}
+	}
+
+	owns_iteration = nini_follow.state == NINI_FOLLOW_PROBING;
+	k_mutex_unlock(&esb_radio_lock);
+	return owns_iteration;
+}
+#endif
+
 /* Called only by the connection TX owner, never by an ISR/second producer.
  * Returns true while ordinary producer work must yield to rendezvous. */
 bool esb_channel_search_poll(bool blocked)
 {
 #if CONFIG_NINI_CHANNEL_FOLLOW
-	/* nini armed-follow 节拍：必须放在 profile 1 提前 return 之前。
-	 * ① 中断侧确认（CONFIRMED）→ 本线程收尾：写 NVS + 全彩确认灯 + 日志
-	 *    （落盘与上游配对持久化同处连接线程，不进 ESB 事件中断栈）；
-	 * ② ARMED + receiver 静默 → 自研轻量切到通告目标；
-	 * ③ PROBING 超时或 armed 过期 → 清掉，交给既有失锁搜索兜底
-	 *    （ping_failures 会自然到 3，从 target 起搜）。 */
-	{
-		int64_t nini_now = k_uptime_get();
-		uint8_t nini_ch = 0;
-		if (nini_follow_finish(&nini_follow, &nini_ch)) {
-			int nini_persist_err = nini_follow_persist(nini_ch);
-			LOG_INF("nini: followed receiver to channel %u (persist %d)",
-				nini_ch, nini_persist_err);
-			nini_follow_notify_success();
-		} else if (nini_follow_wants_switch(&nini_follow, ping_failures, nini_now,
-						     blocked || esb_ota_is_active())) {
-			if (nini_follow_retune(nini_follow_target(&nini_follow)) == 0) {
-				(void)nini_follow_mark_switched(&nini_follow, nini_now);
-				LOG_INF("nini: receiver silent after channel announcement, switched to %u",
-					radio_channel);
-			}
-		} else if (nini_follow_timed_out(&nini_follow, nini_now)) {
-			LOG_INF("nini: channel follow to %u unconfirmed, falling back to search",
-				nini_follow_target(&nini_follow));
-			nini_follow_consume(&nini_follow);
-		} else if (nini_follow_expired(&nini_follow, nini_now)) {
-			nini_follow_consume(&nini_follow);
-		}
+	/* follow 必须早于 profile 1 的提前 return；PROBING 独占本轮，
+	 * 防止通用 found/search 把当前目标当作旧证明或再次搬台。 */
+	if (nini_follow_poll(blocked)) {
+		return true;
 	}
 #endif
 	/* A joiner's staging may already have promoted in the sensor thread.
@@ -4485,7 +4703,13 @@ bool esb_channel_search_poll(bool blocked)
 			address_error = sys_write(PAIRED_ID, retained->paired_addr, paired_addr, sizeof(paired_addr));
 		}
 		int channel_error = 0;
-		if (channel_confirmed && retained->rf_channel != stored) {
+		bool nini_persist_pending = false;
+#if CONFIG_NINI_CHANNEL_FOLLOW
+		/* follow 已确认但正在重试 NVS：通用 found 仍负责恢复 NORMAL
+		 * 数据/状态，信道存储由 follow 独占，避免 double-write/覆盖。 */
+		nini_persist_pending = nini_follow.state == NINI_FOLLOW_CONFIRMED;
+#endif
+		if (channel_confirmed && retained->rf_channel != stored && !nini_persist_pending) {
 			channel_error = sys_write(RF_CHANNEL_ID, &retained->rf_channel, &stored, sizeof(stored));
 			if (channel_error < 0) {
 				LOG_WRN("Recovered channel persistence failed: %d", channel_error);
@@ -4679,80 +4903,122 @@ void esb_channel_control_end(void)
 	k_mutex_unlock(&esb_radio_lock);
 }
 #else
-/* ---- nini 换信道跟随：端口（自研轻量切换，不调用上游重定向/搜索流程） ---- */
+/* ---- nini 换信道跟随：射频/NVS 端口（调用方持 esb_radio_lock） ---- */
 
-/* 轻量切换（研究/自适应换信道研究报告.md §4.1 的 PTX 序列）：持射频锁 → 等空闲 →
- * 让出 raw RX → flush → 设频。不整模块重初始化，也不清时间同步：receiver 的网络
- * 时钟跨信道连续，距上个 PONG 才约 2 秒，在 10 秒外推上限内；切后首个 PONG 照常
- * 更新滤波。由连接线程（射频 TX 拥有者）调用；射频忙返回 -EBUSY，下个节拍重试。 */
-static int nini_follow_retune(uint8_t target)
+/* 等空闲 → 让出 raw RX → flush → 设频。保留网络时钟滤波，但 TDMA/relay
+ * 会话要由新信道的 NORMAL 重新取得；PROBING/手动证明期间先停普通数据。 */
+static int nini_follow_radio_retune_locked(uint8_t target, bool follow_final)
 {
 	int err = -EBUSY;
-	k_mutex_lock(&esb_radio_lock, K_FOREVER);
 	bool raw_quiesced = false;
 	if (esb_is_idle() && esb_raw_rx_quiesce() == 0) {
 		raw_quiesced = true;
 		drop_failed_tx_payload_if_pending();
 		esb_flush_tx();
 		esb_flush_rx();
-		err = esb_set_rf_channel(target);
+		unsigned key = irq_lock();
+		/* 自动跟随的最终复核必须与设频同属一个 IRQ 临界区：raw-RX
+		 * 等待期间到来的 fresh PONG/通告也算反证，不得切完才看到。 */
+		if (follow_final
+		    && (nini_follow.state != NINI_FOLLOW_RETUNING
+			|| nini_follow_queue.count != 0 || nini_follow_queue.overflow
+			|| nini_follow_queue.epoch != nini_follow.epoch)) {
+			err = -EAGAIN;
+		} else {
+			err = esb_set_rf_channel(target);
+			if (err == 0) {
+				radio_channel = target;
+				ping_pending = false;
+				channel_search = false;
+				channel_wait_normal = true;
+				atomic_set(&channel_found, false);
+				atomic_set(&channel_heard, false);
+			}
+		}
+		irq_unlock(key);
 		if (err == 0) {
-			radio_channel = target;
-			ping_pending = false;
 			esb_presence_reset();
 		}
 	}
 	if (raw_quiesced) {
 		esb_raw_rx_resume();
 	}
-	k_mutex_unlock(&esb_radio_lock);
-	if (err == 0) {
-		connection_request_ping_resync();
-	}
 	return err;
 }
 
-/* 确认后才持久化：目标等于默认信道时写 DEFAULT（清掉持久化覆盖）。 */
-static int nini_follow_persist(uint8_t target)
+/* 每次确认都执行真实写：sys_write 失败前也会更新 retained，若用 RAM 相等
+ * 跳过，会把上次失败或后续人工恢复伪装成成功。换台频率低，不做此快捷路径。 */
+static int nini_follow_persist(uint8_t target, uint8_t stored)
 {
-	uint8_t stored = target == RADIO_RF_CHANNEL ? ESB_RF_CHANNEL_DEFAULT
-						   : esb_rf_channel_encode(target);
-	if (retained->rf_channel == stored) {
-		return 0;
+	if (target > 100) {
+		return -EINVAL;
 	}
 	return sys_write(RF_CHANNEL_ID, &retained->rf_channel, &stored, sizeof(stored));
 }
-
-static void nini_follow_notify_success(void)
-{
-	/* NINI 灯语下 LED_SUCCESS = 全彩闪 1.2s（换信道成功确认）。 */
-	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), LED_SUCCESS);
-}
 #endif
 
-/* 串口 channel / clearchannel：手动换台 = 立即轻量切换（射频忙则短暂重试）
- * + 写 NVS + 确认灯。非 nini 板返回 -ENOTSUP（调用方仍走上游路径）。 */
-int nini_follow_manual_switch(uint8_t channel, bool persist)
+/* 手动 SET 与自动 follow 共用 esb_radio_lock；活动事务/OTA/raw/pairing/
+ * search/redirect 中明确返回忙，不做跨线程 supersede。 */
+static int nini_follow_manual_common(uint8_t channel, bool clear, bool persist)
 {
 #if CONFIG_NINI_CHANNEL_FOLLOW
 	if (channel > 100) {
 		return -EINVAL;
 	}
 	int err = -EBUSY;
-	for (unsigned attempt = 0; attempt < 20 && err != 0; attempt++) {
-		err = nini_follow_retune(channel);
-		if (err) {
-			k_msleep(10);
+	for (unsigned attempt = 0; attempt < 20; attempt++) {
+		k_mutex_lock(&esb_radio_lock, K_FOREVER);
+		if (!esb_initialized) {
+			k_mutex_unlock(&esb_radio_lock);
+			return -ENODEV;
 		}
+		if (nini_follow.state != NINI_FOLLOW_IDLE || nini_follow_queue.count != 0
+		    || nini_follow_hard_blocked() || nini_follow_external_rf()
+		    || connection_get_ota_suppressed()) {
+			k_mutex_unlock(&esb_radio_lock);
+			return -EBUSY;
+		}
+		err = nini_follow_radio_retune_locked(channel, false);
+		if (err == 0) {
+			/* 手动 RF 已成功：切台前/切台中收到的旧通告不得之后反向覆盖。 */
+			unsigned key = irq_lock();
+			uint32_t epoch = nini_follow_queue_invalidate_locked(&nini_follow_queue);
+			irq_unlock(key);
+			(void)nini_follow_reset(&nini_follow, epoch);
+			if (persist) {
+				uint8_t stored = clear ? ESB_RF_CHANNEL_DEFAULT
+					: esb_rf_channel_encode(channel);
+				err = nini_follow_persist(channel, stored);
+			}
+			k_mutex_unlock(&esb_radio_lock);
+			connection_request_ping_resync();
+			led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(),
+				err ? LED_PARTIAL : LED_SUCCESS);
+			return err;
+		}
+		k_mutex_unlock(&esb_radio_lock);
+		k_msleep(10);
 	}
-	if (err) {
-		return err;
-	}
-	err = persist ? nini_follow_persist(channel) : 0;
-	nini_follow_notify_success();
 	return err;
 #else
 	ARG_UNUSED(channel);
+	ARG_UNUSED(clear);
+	ARG_UNUSED(persist);
+	return -ENOTSUP;
+#endif
+}
+
+int nini_follow_manual_switch(uint8_t channel, bool persist)
+{
+	/* 显式 SET 84 也保存显式 84，不与 CLEAR/DEFAULT 混淆。 */
+	return nini_follow_manual_common(channel, false, persist);
+}
+
+int nini_follow_manual_clear(bool persist)
+{
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	return nini_follow_manual_common(RADIO_RF_CHANNEL, true, persist);
+#else
 	ARG_UNUSED(persist);
 	return -ENOTSUP;
 #endif
@@ -5049,13 +5315,13 @@ static void esb_thread(void)
 				irq_unlock(key);
 				int err;
 #if CONFIG_NINI_CHANNEL_FOLLOW
-				/* nini armed-follow：换信道命令的目标已由 PONG 钩子记下，这里只按
-				 * 「已受理」回显，不执行上游的立即切换；receiver 静默后由
-				 * esb_channel_search_poll 开头的节拍执行自研轻量切换。 */
-				if ((executing_command == ESB_PONG_FLAG_SET_CHANNEL
-				     || executing_command == ESB_PONG_FLAG_CLEAR_CHANNEL)
-				    && nini_follow_intercept(&nini_follow, k_uptime_get())) {
-					err = 0;
+				/* NINI SET/CLEAR 的 arm/目标/类型完全由同一 PONG 的 ISR
+				 * 事件决定；这里只终结旧命令并回显，不读 connection 线程的
+				 * follow 状态，也绝不落到已屏蔽的上游立即换台 handler。 */
+				if (executing_command == ESB_PONG_FLAG_SET_CHANNEL
+				    || executing_command == ESB_PONG_FLAG_CLEAR_CHANNEL) {
+					err = executing_command == ESB_PONG_FLAG_SET_CHANNEL
+						&& executing_channel_value > 100 ? -EINVAL : 0;
 				} else
 #endif
 				err = esb_remote_command_execute(executing_command);
@@ -5067,6 +5333,12 @@ static void esb_thread(void)
 						&& (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
 						    || executing_command == ESB_PONG_FLAG_DATA_COLLECT_ON
 						    || executing_command == ESB_PONG_FLAG_TDMA_OFF));
+#if CONFIG_NINI_CHANNEL_FOLLOW
+					/* 合法/非法 SET/CLEAR 都只终结一次；事件队列溢出或 OTA
+					 * 排除时由既有失锁搜索兜底，不能每 100ms 重试旧命令。 */
+					consumed = consumed || executing_command == ESB_PONG_FLAG_SET_CHANNEL
+						|| executing_command == ESB_PONG_FLAG_CLEAR_CHANNEL;
+#endif
 					remote_command_rejected = !consumed;
 					if (consumed) {
 						acked_remote_command = executing_command;

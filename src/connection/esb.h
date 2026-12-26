@@ -65,6 +65,8 @@ int esb_reinitialize(void);
 #if CONFIG_NINI_CHANNEL_FOLLOW
 /* nini：串口手动换台——自研轻量切换（射频忙短暂重试）+ 可选写 NVS + 确认灯。 */
 int nini_follow_manual_switch(uint8_t channel, bool persist);
+/* CLEAR 才写 DEFAULT；显式 channel 84 仍保存显式 84。 */
+int nini_follow_manual_clear(bool persist);
 #else
 /* Channel control holds this boundary across storage and radio reinit. */
 int esb_channel_control_begin(void);

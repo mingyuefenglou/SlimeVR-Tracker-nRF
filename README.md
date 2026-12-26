@@ -134,11 +134,11 @@ west build -b nini_slimevr_uf2 -d build -s app --sysbuild --pristine -- \
 
 receiver 通告换信道（自动避让，或串口 `send all channel <n>`）时，本固件**不立即切换**：
 
-1. **收到通告 → 只记下目标信道，照常工作**。上游做法是立刻整模块重初始化并切走，而 receiver 要 3 秒后才开始切换，这期间收不到数据。
-2. **检测到 receiver 静默**（连续 2 个 PING 无应答、距最后一条通告 ≥1.5 秒）→ 自行轻量切换：等射频空闲 → 让出原始采集 → 清缓存 → 设新信道 → 立即发 PING；不整模块重初始化，时间同步在切后首个应答照常更新。
-3. **收到合法应答后才写入 NVS 并播全彩闪一次**（换信道成功）；3 秒内没有应答则放弃，交给跨信道搜索找回。
+1. **收到通告 → ISR 只入队，连接线程记目标并照常工作**。上游做法是立刻整模块重初始化并切走，而 receiver 要 3 秒后才开始切换。v38 使用 PONG/SET/CLEAR/PING_MISS 事件队列，ISR 不改状态、不落盘。
+2. **检测到 receiver 静默**（2 个专用 PING 超时、距最后通告 ≥1.5 秒、首次通告满 3.2 秒）→ 设频前再次复核，再轻量切换；保留网络时钟滤波，普通数据等到新信道的 NORMAL 重新证明 TDMA 会话后恢复。
+3. **同代、同目标、切换后到达的合法应答才确认**；NVS 保存成功才播全彩闪一次。写失败做 3 次真实重试（首次 PARTIAL、最终 FAILED），3 秒 PROBE 失败先回旧信道一次，再交给跨信道搜索。
 
-串口 `channel <n>` / `clearchannel` 走同一套轻量切换（立即执行）。仅本板启用（`CONFIG_NINI_CHANNEL_FOLLOW`），其它板保持上游行为。
+串口 `channel <n>` / `clearchannel` 走同一套轻量切换与射频/NVS 仲裁；活动 follow、OTA/raw/pairing/search 中会明确返回忙，稍后重试。显式 `channel 84` 保存 84，`clearchannel` 才恢复 DEFAULT。仅本板启用（`CONFIG_NINI_CHANNEL_FOLLOW`），其它板保持上游行为。
 
 ## LED 状态机（三通道并行渲染）
 
