@@ -160,6 +160,18 @@ void connection_request_ping_resync(void)
 	connection_signal_wake();
 }
 
+#if CONFIG_NINI_CHANNEL_FOLLOW
+void connection_note_external_ping_sent(uint32_t interval_ms)
+{
+	/* follow 探测/证明 PING 已直接经 esb_write_ping 发出：推进调度截止，
+	 * 不消费 ISR 期间置位的 ping_resync_requested。 */
+	atomic_set(&next_ping_deadline_ms,
+		   (atomic_val_t)(k_uptime_get_32() + interval_ms));
+	atomic_set(&ping_server_phase_aligned, 0);
+	ping_aligned_interval_ms = 0;
+}
+#endif
+
 void connection_print_ping_stats(void)
 {
 	uint32_t attempts_in_window = (uint32_t)atomic_get(&ping_sched_stats.attempts_in_window);
@@ -1947,6 +1959,14 @@ static void ping_build(uint8_t ping[ESB_PING_LEN])
 /* Zero means this iteration serviced PING; otherwise return its next wake delay. */
 static uint32_t connection_service_ping(int64_t now)
 {
+#if CONFIG_NINI_CHANNEL_FOLLOW
+	/* follow 探测/证明 PING 在途：让路 25ms，不消费 ping_resync_requested，
+	 * 也不覆盖在途 PING 计数器（快探测只在自己 !ping_pending 时发）。 */
+	if (esb_ping_is_pending()) {
+		atomic_set(&next_ping_deadline_ms, (atomic_val_t)((uint32_t)now + 25U));
+		return 25U;
+	}
+#endif
 	/* Synchronized operation derives the next PING directly from server
 	 * frame time. The deterministic interval is always <=1 second and the
 	 * following physical slot is reserved by every tracker. Startup and

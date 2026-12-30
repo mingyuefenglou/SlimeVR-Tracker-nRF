@@ -2468,18 +2468,23 @@ static void console_cmd_channel(size_t argc, char **argv)
 		console_reject();
 	} else {
 #if CONFIG_NINI_CHANNEL_FOLLOW
-		/* nini：手动换台 = 轻量切换（不整模块重初始化）+ 写 NVS + 全彩确认灯。
-		 * 自动 follow 活动期由 RF/NVS 仲裁器明确拒绝，稍后可重试。 */
+		/* nini：手动换台 = 轻量切换（不整模块重初始化）+ 链路证明 + 写 NVS +
+		 * 成功后恰好一次全彩确认（由 LED session 发出）；失败由 console_reject
+		 * 给一次红双闪，绝不假成功或重复叠灯。 */
 		int err = nini_follow_manual_switch((uint8_t)channel, true);
-		if (err == -EBUSY) {
-			printk("Channel busy; retry after follow/proof finishes.\n");
+		if (err == 0) {
+			printk("RF channel saved to NVS: %d\n", (int)channel);
+			printk("Channel %d link proven and saved\n", (int)channel);
+		} else if (err == -EBUSY) {
+			printk("Channel busy: OTA/raw/migration/radio busy after retry (no switch).\n");
 			console_reject();
-		} else if (err) {
-			printk("Error: channel switch failed: %d (radio busy or unavailable)\n", err);
+		} else if (err == -ETIMEDOUT) {
+			printk("Channel %d not confirmed on link in time; old channel/search restored, NVS not saved.\n",
+			       (int)channel);
 			console_reject();
 		} else {
-			printk("RF channel saved to NVS: %d\n", (int)channel);
-			printk("Switched to channel %d (lightweight retune)\n", (int)channel);
+			printk("Channel failed (err=%d), NVS not confirmed saved.\n", err);
+			console_reject();
 		}
 #else
 		int err = channel_control_set((int)channel);
@@ -2500,14 +2505,18 @@ static void console_cmd_clearchannel(size_t argc, char **argv)
 	printk("Clearing RF channel setting (restore default)\n");
 #if CONFIG_NINI_CHANNEL_FOLLOW
 	int err = nini_follow_manual_clear(true);
-	if (err == -EBUSY) {
-		printk("Channel busy; retry after follow/proof finishes.\n");
+	if (err == 0) {
+		printk("Default RF channel (0xFF) saved; on channel %d (link proven)\n",
+		       CONFIG_RADIO_RF_CHANNEL);
+	} else if (err == -EBUSY) {
+		printk("Channel busy: OTA/raw/migration/radio busy after retry (no switch).\n");
 		console_reject();
-	} else if (err) {
-		printk("Error: default channel restore failed: %d (radio busy or unavailable)\n", err);
+	} else if (err == -ETIMEDOUT) {
+		printk("Default channel not confirmed on link in time; old channel/search restored, NVS not saved.\n");
 		console_reject();
 	} else {
-		printk("Switched to default channel %d (lightweight retune)\n", CONFIG_RADIO_RF_CHANNEL);
+		printk("Error: default channel restore failed: %d (NVS not confirmed saved)\n", err);
+		console_reject();
 	}
 #else
 	int err = channel_control_reset();

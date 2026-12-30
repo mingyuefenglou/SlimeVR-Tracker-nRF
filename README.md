@@ -130,15 +130,15 @@ west build -b nini_slimevr_uf2 -d build -s app --sysbuild --pristine -- \
 - 每次自愈重启计数 +1（跨重启保持）；**累计 5 次**后停止自动重启，保持错误红灯状态等手动恢复（长按 12s 重启 / 断电）
 - **连续 60s 无错误**计数自动清零——瞬时故障自愈不累积封禁
 
-## 换信道跟随（NINI，软切换）
+## 换信道跟随（NINI，软切换，v39）
 
 receiver 通告换信道（自动避让，或串口 `send all channel <n>`）时，本固件**不立即切换**：
 
-1. **收到通告 → ISR 只入队，连接线程记目标并照常工作**。上游做法是立刻整模块重初始化并切走，而 receiver 要 3 秒后才开始切换。v38 使用 PONG/SET/CLEAR/PING_MISS 事件队列，ISR 不改状态、不落盘。
-2. **检测到 receiver 静默**（2 个专用 PING 超时、距最后通告 ≥1.5 秒、首次通告满 3.2 秒）→ 设频前再次复核，再轻量切换；保留网络时钟滤波，普通数据等到新信道的 NORMAL 重新证明 TDMA 会话后恢复。
-3. **同代、同目标、切换后到达的合法应答才确认**；NVS 保存成功才播全彩闪一次。写失败做 3 次真实重试（首次 PARTIAL、最终 FAILED），3 秒 PROBE 失败先回旧信道一次，再交给跨信道搜索。
+1. **收到通告 → ISR 只入队，连接线程记目标并照常工作**。上游做法是立刻整模块重初始化并切走，而 receiver 要 3 秒后才开始切换。v39 使用 SET/CLEAR/NORMAL/PONG/PING_MISS 事件队列（深度 8）与 `nini_announce_seq`；ISR 不改状态、不落盘。同信道通告不搬 RF，静默后直接进入验证/落盘流程。
+2. **快探测 + 证明闭环**：arm 满 1s 后在旧信道开启 ~120ms 轻量快探测 PING（专用 110ms 短超时、入队 MISS、不覆盖在途 PING）；2 个 MISS + 距最后通告 ≥350ms + 最小 arm 龄 1200ms → 设频前按 `announce_seq` 精确复核（队列里的普通 PONG/MISS 不再误杀 retune，新通告反证则回退重判）。切到目标后 **PROBING 每 35ms 持续发证明 PING**（仅 `!ping_pending` 时发；连接线程 PING 调度让路 25ms），目标信道首个合法 PONG 进 CONFIRMED；随后优先由通用 `channel_found` 块恢复 NORMAL/TDMA 数据面，**数据恢复后**才在 `esb_radio_lock` 之外写 NVS，保存成功才播一次全彩 `LED_SUCCESS`。切台会清掉旧信道的 `channel_confirmed`/命令回显/延迟历史与 `channel_wait_normal` 证明。
+3. **终态与灯**：NVS 3 次真实重试（写完成后 250/1000ms 退避，重试不再播 PARTIAL）；确认后 2s 数据面未恢复（`FINISH_LINK_TIMEOUT`）、3s PROBE 超时或手动 2s 不可达 → 回旧信道一次 + 红双闪；ARMED 连续 3 条旧信道 NORMAL 或 10s 无切换 → 静默 disarm；事件队列溢出只重锚 epoch 保状态，不再回退旧信道。手动 `channel <n>` / `clearchannel` 走 console mailbox + 同一证明/落盘流程：成功一次全彩、失败由 console 一次红双闪，绝不假成功。静息 >3 分钟的静态降亮对 `LED_SUCCESS` 豁免（1.2s 全彩保持满量程，其余灯仍保持拍板的 1% 静息降亮）。
 
-串口 `channel <n>` / `clearchannel` 走同一套轻量切换与射频/NVS 仲裁；活动 follow、OTA/raw/pairing/search 中会明确返回忙，稍后重试。显式 `channel 84` 保存 84，`clearchannel` 才恢复 DEFAULT。仅本板启用（`CONFIG_NINI_CHANNEL_FOLLOW`），其它板保持上游行为。
+显式 `channel 84` 保存 84，`clearchannel` 才恢复 DEFAULT（0xFF）。仅本板启用（`CONFIG_NINI_CHANNEL_FOLLOW`），其它板保持上游行为。
 
 ## LED 状态机（三通道并行渲染）
 
