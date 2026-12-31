@@ -46,8 +46,15 @@ enum behavior_id {
 	BEHAVIOR_NINI_EXIT,
 	BEHAVIOR_NINI_MANUAL_EXIT,
 #endif
+	BEHAVIOR_HOP_SUCCESS,
 	BEHAVIOR_COUNT
 };
+/* 换台成功仅 NINI 日常构建使用全彩角色；非 NINI 构建保留占位描述符。 */
+#if CONFIG_NINI_LED_DAILY
+#define BEHAVIOR_HOP_SUCCESS_ROLE LED_ROLE_FULL
+#else
+#define BEHAVIOR_HOP_SUCCESS_ROLE LED_ROLE_NEUTRAL
+#endif
 static const struct led_behavior behaviors[] = {
 	[BEHAVIOR_ACK] = {
 		.style = LED_STYLE_SHORT, .role = LED_ROLE_INTERACTION, .level = LED_LEVEL_TASK,
@@ -217,6 +224,12 @@ static const struct led_behavior behaviors[] = {
 		.extent = LED_FINITE, .duration_ms = LED_MANUAL_EXIT_VISUAL_MS, .priority = LED_PRIORITY_TASK
 	},
 #endif
+	[BEHAVIOR_HOP_SUCCESS] = { /* 换台成功：全彩单脉冲 300ms 亮 + 50ms 灭 */
+		.style = LED_STYLE_HOP_SUCCESS, .role = BEHAVIOR_HOP_SUCCESS_ROLE,
+		.level = LED_LEVEL_NOTICE,
+		.extent = LED_FINITE, .duration_ms = LED_HOP_SUCCESS_DURATION_MS,
+		.ttl_ms = 3000, .priority = LED_PRIORITY_EVENT, .result_rank = 1
+	},
 };
 /* Dense semantic order makes adding any enum without a map entry a build error. */
 #if CONFIG_NINI_LED_DAILY
@@ -288,6 +301,7 @@ static const uint8_t semantic_behaviors[] = {
 	BEHAVIOR_NINI_LINK_WAIT, /* LED_NINI_LINK_WAIT */
 	BEHAVIOR_NINI_CAL_PROGRESS, /* LED_NINI_CAL_PROGRESS */
 #endif
+	BEHAVIOR_HOP_SUCCESS, /* LED_HOP_SUCCESS */
 };
 _Static_assert(sizeof(behaviors) / sizeof(behaviors[0]) == BEHAVIOR_COUNT, "LED behavior missing descriptor");
 _Static_assert(sizeof(semantic_behaviors) == LED_SEMANTIC_COUNT, "LED semantic missing behavior mapping");
@@ -313,6 +327,7 @@ const char *led_behavior_name(enum led_semantic semantic)
 #if CONFIG_NINI_LED_DAILY
 		, "nini_work", "nini_progress", "nini_link_live", "nini_link_wait", "nini_cal_progress"
 #endif
+		, "hop_success"
 	};
 	_Static_assert(sizeof(names) / sizeof(names[0]) == LED_SEMANTIC_COUNT, "LED semantic missing debug name");
 	return semantic > LED_NONE && semantic < LED_SEMANTIC_COUNT ? names[semantic] : "none";
@@ -326,6 +341,7 @@ const char *led_style_name(enum led_style style)
 		, "nini_work", "nini_charge_cycle", "nini_low", "nini_fault", "nini_ota", "nini_success", "nini_progress",
 		"nini_link_live", "nini_link_wait"
 #endif
+		, "hop_success"
 	};
 	_Static_assert(sizeof(names) / sizeof(names[0]) == LED_STYLE_COUNT, "LED style missing debug name");
 	return style >= LED_STYLE_SHORT && style < LED_STYLE_COUNT ? names[style] : "invalid";

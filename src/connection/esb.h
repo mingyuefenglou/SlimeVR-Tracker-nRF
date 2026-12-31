@@ -67,8 +67,9 @@ int esb_reinitialize(void);
 int nini_follow_manual_switch(uint8_t channel, bool persist);
 /* CLEAR 才写 DEFAULT；显式 channel 84 仍保存显式 84。 */
 int nini_follow_manual_clear(bool persist);
-/* follow 探测/证明 PING 是否在途（connection PING 调度让路用）。 */
-bool esb_ping_is_pending(void);
+/* follow 是否独占 PING 调度（ARMED 快探测窗口、RETUNING、PROBING、
+ * CONFIRMED 且数据闸未开）。 */
+bool esb_nini_follow_ping_owned(void);
 #else
 /* Channel control holds this boundary across storage and radio reinit. */
 int esb_channel_control_begin(void);

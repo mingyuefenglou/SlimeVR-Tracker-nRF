@@ -170,6 +170,11 @@ void connection_note_external_ping_sent(uint32_t interval_ms)
 	atomic_set(&ping_server_phase_aligned, 0);
 	ping_aligned_interval_ms = 0;
 }
+
+void connection_wake_only(void)
+{
+	connection_signal_wake();
+}
 #endif
 
 void connection_print_ping_stats(void)
@@ -1960,10 +1965,11 @@ static void ping_build(uint8_t ping[ESB_PING_LEN])
 static uint32_t connection_service_ping(int64_t now)
 {
 #if CONFIG_NINI_CHANNEL_FOLLOW
-	/* follow 探测/证明 PING 在途：让路 25ms，不消费 ping_resync_requested，
-	 * 也不覆盖在途 PING 计数器（快探测只在自己 !ping_pending 时发）。 */
-	if (esb_ping_is_pending()) {
-		atomic_set(&next_ping_deadline_ms, (atomic_val_t)((uint32_t)now + 25U));
+	/* follow 独占 PING 节奏（ARMED 快探测窗口 / RETUNING / PROBING /
+	 * CONFIRMED 且数据闸未开）：不发普通 PING、不消费 ping_resync_requested。
+	 * 必须返回非零，避免 connection_thread 的 ping_wait_ms==0 分支 continue
+	 * 跳过旧信道上的数据发送。 */
+	if (esb_nini_follow_ping_owned()) {
 		return 25U;
 	}
 #endif

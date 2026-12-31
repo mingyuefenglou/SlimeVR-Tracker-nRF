@@ -478,6 +478,104 @@ static void test_runtime_factors(void)
 	assert(led_nini_set_map((uint8_t[]){0, 1, 2}));
 }
 
+/* 换台成功灯语（v40）：LED_HOP_SUCCESS 全彩单脉冲 300ms 亮 + 50ms 灭；
+ * 描述符/时间轴/静止降亮豁免；LED_SUCCESS 4 脉冲保持不变。 */
+static void test_hop_success_pulse(void)
+{
+	const struct led_behavior *hop = led_behavior_get(LED_HOP_SUCCESS);
+	assert(hop != NULL);
+	assert(hop->style == LED_STYLE_HOP_SUCCESS);
+	assert(hop->role == LED_ROLE_FULL);
+	assert(hop->level == LED_LEVEL_NOTICE);
+	assert(hop->extent == LED_FINITE);
+	assert(hop->duration_ms == LED_HOP_SUCCESS_DURATION_MS);
+	assert(hop->ttl_ms == 3000);
+	assert(hop->priority == LED_PRIORITY_EVENT);
+	assert(hop->result_rank == 1);
+	assert(LED_HOP_SUCCESS_DURATION_MS == 350U);
+	/* LED_SUCCESS 仍映射旧 4 脉冲行为 */
+	const struct led_behavior *succ = led_behavior_get(LED_SUCCESS);
+	assert(succ->style == LED_STYLE_NINI_SUCCESS && succ->role == LED_ROLE_FULL);
+	assert(succ->duration_ms == 1200);
+
+	/* 纯时间轴：0..345ms 采样，仅一个上升沿、亮 300ms、349ms 为 0、350ms 完结 */
+	int rises = 0, lit_ms = 0;
+	bool prev_lit = false;
+	for (uint32_t t = 0; t < 350; t += 5) {
+		struct led_envelope env = led_timeline(LED_STYLE_HOP_SUCCESS, t, false, false);
+		assert(env.value_pptt == 0 || env.value_pptt == 10000);
+		bool lit = env.value_pptt == 10000;
+		if (lit && !prev_lit) {
+			rises++;
+		}
+		if (lit) {
+			lit_ms += 5;
+		}
+		prev_lit = lit;
+	}
+	assert(rises == 1 && lit_ms == 300);
+	assert(led_timeline(LED_STYLE_HOP_SUCCESS, 349, false, false).value_pptt == 0);
+	assert(!led_timeline_behavior(hop, 349, false, true).complete);
+	assert(led_timeline_behavior(hop, 350, false, true).complete);
+
+	/* 引擎：静止 >180s 时背景降 800；换台成功单脉冲期间满量程，结束回 800 */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	host_rest_duration_ms = 181000;
+	host_step(5000);
+	assert(host_nini_dim == 800);
+	struct led_token tok = led_begin(LED_OWNER_RADIO, led_request_id());
+	assert(tok.session != 0);
+	assert(led_result(tok, led_event_id(), LED_HOP_SUCCESS) == LED_ADMITTED);
+	host_step(5050);
+	assert(engine.winner.semantic == LED_HOP_SUCCESS);
+	assert(host_nini_dim == 10000); /* 静止降亮豁免 */
+	assert(host_value == 0);        /* 600ms 起始黑间隔内 */
+	host_step(5600); /* origin 5600，elapsed 0：亮段起点 */
+	assert(host_value == 10000 && host_role == LED_ROLE_FULL);
+	assert(host_level == LED_LEVEL_NOTICE && host_nini_dim == 10000);
+	rises = 1;
+	lit_ms = 5;
+	prev_lit = true;
+	for (uint32_t t = 5605; t <= 5945; t += 5) {
+		host_step(t);
+		assert(engine.winner.semantic == LED_HOP_SUCCESS);
+		assert(host_nini_dim == 10000);
+		assert(host_role == LED_ROLE_FULL);
+		assert(host_value == 0 || host_value == 10000);
+		bool lit = host_value == 10000;
+		if (lit && !prev_lit) {
+			rises++;
+		}
+		if (lit) {
+			lit_ms += 5;
+		}
+		prev_lit = lit;
+	}
+	assert(rises == 1 && lit_ms == 300);
+	host_step(6000);
+	assert(engine.winner.semantic == LED_NINI_WORK);
+	assert(host_nini_dim == 800); /* 动画结束回静止降亮 */
+
+	/* LED_SUCCESS 仍为 4 脉冲（配对/校准用） */
+	host_reset(LED_CAP_TRI_DISCRETE);
+	host_step(5000);
+	assert(led_request_event(LED_OWNER_SYSTEM, 1, 1, LED_SUCCESS) == LED_ADMITTED);
+	host_step(5050); /* 起始黑间隔中 */
+	assert(engine.winner.semantic == LED_SUCCESS && host_value == 0);
+	int pulses = 0;
+	prev_lit = false;
+	for (uint32_t t = 5600; t < 6800; t += 10) {
+		host_step(t);
+		assert(engine.winner.semantic == LED_SUCCESS);
+		bool lit = host_value == 10000;
+		if (lit && !prev_lit) {
+			pulses++;
+		}
+		prev_lit = lit;
+	}
+	assert(pulses == 4);
+}
+
 #if CONFIG_LED_NETWORK_SYNC
 /* A（P2c 补）：LED 网络同步——WORK/LINK/CHARGING 相位跟接收器网络时间（多机同闪），
  * 无网络回落本地墙钟。led_clock_raw 的 offset 是 led.c 静态量：本函数独占其初态
@@ -535,6 +633,7 @@ int main(void)
 	(void)test_cal_gradient;
 	(void)test_exit_full_colour;
 	(void)test_runtime_factors;
+	(void)test_hop_success_pulse;
 	test_network_phase();
 	puts("nini daily LED: network phase sync (WORK/LINK/CHARGING + local fallback) passed");
 #else
@@ -547,6 +646,7 @@ int main(void)
 	test_cal_gradient();
 	test_exit_full_colour();
 	test_runtime_factors();
+	test_hop_success_pulse();
 	puts("nini daily LED: background mapping/wall grid/reshaped semantics/timeline/runtime factors passed");
 #endif
 	return 0;

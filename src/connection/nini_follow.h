@@ -53,7 +53,7 @@ enum nini_follow_event_kind {
 	NINI_FOLLOW_EV_PONG,      /* 其它已准入 PONG（CHANNEL_CONFIRM / 命令 echo 等） */
 	NINI_FOLLOW_EV_SET,       /* SET_CHANNEL，target<=100 已校验 */
 	NINI_FOLLOW_EV_CLEAR,     /* CLEAR_CHANNEL，target=default, stored=0xFF */
-	NINI_FOLLOW_EV_PING_MISS, /* own PING 超时（自动探测与 legacy 超时都推） */
+	NINI_FOLLOW_EV_PING_MISS, /* follow 探测/证明 PING 超时（普通 legacy 超时不推） */
 	NINI_FOLLOW_EV_NORMAL,    /* pong_flags == NORMAL 且过全部准入门 */
 };
 

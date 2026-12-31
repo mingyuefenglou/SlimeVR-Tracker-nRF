@@ -63,6 +63,7 @@ static const struct segment nini_link_wait[] = {
 	{1200, SEGMENT_LINEAR_UP}, {1200, SEGMENT_LINEAR_DOWN}, {4600, SEGMENT_OFF}
 };
 #endif
+static const struct segment hop_success[] = {{300, SEGMENT_ON}, {50, SEGMENT_OFF}};
 static const struct timeline timelines[] = {
 	[LED_STYLE_SHORT] = {short_ack, 800, 2, false},
 	[LED_STYLE_SUCCESS] = {success, 2000, 8, false},
@@ -89,6 +90,7 @@ static const struct timeline timelines[] = {
 	[LED_STYLE_NINI_LINK_LIVE] = {nini_link_live, 20000, 4, false},
 	[LED_STYLE_NINI_LINK_WAIT] = {nini_link_wait, 20000, 7, false},
 #endif
+	[LED_STYLE_HOP_SUCCESS] = {hop_success, LED_HOP_SUCCESS_DURATION_MS, 2, false},
 };
 _Static_assert(sizeof(timelines) / sizeof(timelines[0]) == LED_STYLE_COUNT, "LED style missing timeline");
 

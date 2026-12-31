@@ -63,8 +63,11 @@ enum led_semantic {
 	LED_NINI_LINK_WAIT, /* nini 未配对/断链：蓝双拍 @10s+@13s（链路轨） */
 	LED_NINI_CAL_PROGRESS, /* nini 磁校准进度：红→绿渐变 + ±10% 摆动（P2e） */
 #endif
+	LED_HOP_SUCCESS,     /* 换台跟随保存成功：全彩单脉冲一次 */
 	LED_SEMANTIC_COUNT
 };
+/* 换台成功单脉冲时长：300ms 亮 + 50ms 灭。 */
+#define LED_HOP_SUCCESS_DURATION_MS 350U
 
 /* One local startup cue per application boot, including SYSTEMOFF wake. */
 void led_startup(void);

@@ -21,8 +21,8 @@ static uint32_t identity(struct led_engine *e)
 }
 static bool terminal(enum led_semantic semantic)
 {
-	return semantic == LED_SUCCESS || semantic == LED_FAILED || semantic == LED_PARTIAL
-		|| semantic == LED_APPLIED_NOT_SAVED || semantic == LED_CANCELLED;
+	return semantic == LED_SUCCESS || semantic == LED_HOP_SUCCESS || semantic == LED_FAILED
+		|| semantic == LED_PARTIAL || semantic == LED_APPLIED_NOT_SAVED || semantic == LED_CANCELLED;
 }
 static bool non_success(enum led_semantic semantic)
 {

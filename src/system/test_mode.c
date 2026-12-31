@@ -27,8 +27,8 @@ void test_mode_user_set(bool enable)
 	led_maintenance_publish(LED_OWNER_SYSTEM, enable);
 	if (was_enabled != enable) {
 		LOG_INF("Test mode %s", enable ? "ENABLED" : "DISABLED");
+		led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_SUCCESS);
 	}
-	led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_SUCCESS);
 }
 
 void test_mode_set_target_tps(uint16_t tps)

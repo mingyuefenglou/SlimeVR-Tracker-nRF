@@ -49,6 +49,7 @@ enum led_style {
 	LED_STYLE_NINI_LINK_LIVE, /* 蓝单拍 @10s：三角 1200+1200ms，20s 栅格 */
 	LED_STYLE_NINI_LINK_WAIT, /* 蓝双拍 @10s+@13s：两只三角，20s 栅格 */
 #endif
+	LED_STYLE_HOP_SUCCESS,   /* 换台成功：300ms ON + 50ms OFF 单脉冲 */
 	LED_STYLE_COUNT
 };
 enum led_role {

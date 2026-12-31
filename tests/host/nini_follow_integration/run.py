@@ -43,12 +43,13 @@ ESB_FUNCTIONS = (
     'esb_channel_search_poll',
     'nini_follow_radio_retune_locked',
     'nini_follow_persist',
-    'esb_ping_is_pending',
+    'esb_nini_follow_ping_owned',
 )
 
 CONNECTION_FUNCTIONS = (
     'connection_service_ping',
     'connection_note_external_ping_sent',
+    'connection_wake_only',
 )
 
 PRELUDE = r'''
@@ -271,13 +272,14 @@ struct led_token { int x; };
 enum led_owner { LED_OWNER_RADIO = 0 };
 enum led_semantic {
 	LED_NONE = 0, LED_SUCCESS = 1, LED_FAILED = 2, LED_PARTIAL = 3,
-	LED_APPLIED_NOT_SAVED = 4,
+	LED_APPLIED_NOT_SAVED = 4, LED_HOP_SUCCESS = 5,
 };
 enum led_admission { LED_ADMITTED = 0, LED_DUPLICATE, LED_STALE, LED_INVALID, LED_SHUTDOWN, LED_CONFLICT };
 
 static int led_begin_calls;
 static int led_result_calls;
 static int led_success_calls;
+static int led_hop_success_calls;
 static int led_failed_calls;
 static int led_partial_calls;
 static int led_applied_not_saved_calls;
@@ -301,6 +303,10 @@ static enum led_admission led_result(struct led_token token, uint32_t event_id,
 		led_success_calls++;
 		order_push('L');
 	}
+	if (semantic == LED_HOP_SUCCESS) {
+		led_hop_success_calls++;
+		order_push('H');
+	}
 	if (semantic == LED_FAILED) { led_failed_calls++; }
 	if (semantic == LED_PARTIAL) { led_partial_calls++; }
 	if (semantic == LED_APPLIED_NOT_SAVED) { led_applied_not_saved_calls++; }
@@ -316,6 +322,7 @@ static struct retained_state *retained = &retained_storage;
 static int sys_write_calls;
 static int sys_write_fail_remaining;
 static uint8_t last_saved_stored;
+static bool last_sys_write_wait_normal;
 static char order_log[512];
 static size_t order_len;
 static void order_push(char c)
@@ -331,6 +338,7 @@ static int sys_write(int id, const void *key, const void *value, size_t len)
 	(void)key;
 	(void)len;
 	assert(radio_lock_depth == 0);
+	last_sys_write_wait_normal = channel_wait_normal;
 	sys_write_calls++;
 	order_push('W');
 	if (sys_write_fail_remaining > 0) {
@@ -411,6 +419,7 @@ static uint8_t link_search_step_candidate(uint32_t step, uint8_t count)
 static struct esb_payload fixture_last_payload;
 static int write_ping_calls;
 static int write_ping_depth;
+static int normal_ping_issued;
 static uint8_t last_ping_data[ESB_PING_LEN];
 static bool write_ping_fail;
 
@@ -422,6 +431,9 @@ static int esb_write_ping(uint8_t *data, bool force_resync)
 	(void)force_resync;
 	write_ping_depth = radio_lock_depth;
 	write_ping_calls++;
+	if (!next_ping_is_follow_probe) {
+		normal_ping_issued++;
+	}
 	if (write_ping_fail) {
 		return -EBUSY;
 	}
@@ -474,10 +486,17 @@ static uint32_t ping_server_phase_delay_ms(uint32_t interval_ms)
 	(void)interval_ms;
 	return 0;
 }
+static bool fixture_tdma_wake_valid;
+static uint32_t fixture_tdma_wake_ms;
 static bool tdma_ping_wake_delay_ms(uint32_t *delay_ms)
 {
-	(void)delay_ms;
-	return false;
+	if (!fixture_tdma_wake_valid) {
+		return false;
+	}
+	if (delay_ms) {
+		*delay_ms = fixture_tdma_wake_ms;
+	}
+	return true;
 }
 static void ping_build(uint8_t ping[ESB_PING_LEN])
 {
@@ -496,7 +515,8 @@ static atomic_t next_ping_deadline_ms;
 static atomic_t ping_server_phase_aligned;
 static uint32_t ping_aligned_interval_ms;
 static atomic_t ping_resync_requested;
-static void connection_signal_wake(void) {}
+static int wake_sem_gives;
+static void connection_signal_wake(void) { wake_sem_gives++; }
 static void connection_request_ping_resync(void)
 {
 	resync_requests++;
@@ -506,6 +526,7 @@ static void connection_request_ping_resync(void)
 	atomic_set(&next_ping_deadline_ms, (atomic_val_t)(uint32_t)fixture_now);
 }
 static void connection_note_external_ping_sent(uint32_t interval_ms);
+void connection_wake_only(void);
 static uint32_t ping_next_periodic_deadline(uint32_t previous_deadline, uint32_t now,
 					    uint32_t interval_ms)
 {
@@ -597,6 +618,7 @@ static void reset_fixture(void)
 	led_begin_calls = 0;
 	led_result_calls = 0;
 	led_success_calls = 0;
+	led_hop_success_calls = 0;
 	led_failed_calls = 0;
 	led_partial_calls = 0;
 	led_applied_not_saved_calls = 0;
@@ -604,6 +626,7 @@ static void reset_fixture(void)
 	sys_write_calls = 0;
 	sys_write_fail_remaining = 0;
 	last_saved_stored = 0;
+	last_sys_write_wait_normal = false;
 	rf_set_calls = 0;
 	fixture_idle = true;
 	quiesce_hook = NULL;
@@ -611,9 +634,13 @@ static void reset_fixture(void)
 	clear_sync_calls = 0;
 	flush_calls = 0;
 	resync_requests = 0;
+	wake_sem_gives = 0;
 	write_ping_calls = 0;
 	write_ping_depth = 0;
+	normal_ping_issued = 0;
 	write_ping_fail = false;
+	fixture_tdma_wake_valid = false;
+	fixture_tdma_wake_ms = 0;
 	memset(&fixture_last_payload, 0, sizeof(fixture_last_payload));
 	memset(last_ping_data, 0, sizeof(last_ping_data));
 	memset(&ping_sched_stats, 0, sizeof(ping_sched_stats));
@@ -703,21 +730,21 @@ static void test_auto_cross_channel_closed_loop(void)
 	assert(sys_write_calls == 0);
 	assert(count_log("nini: link ready") == 1);
 
-	/* 下一拍 link_ready：锁外 NVS 写（radio lock 深度 0）→ 一次 LED_SUCCESS */
+	/* 下一拍 link_ready：锁外 NVS 写（radio lock 深度 0）→ 一次 LED_HOP_SUCCESS 单脉冲 */
 	fixture_now = 2665;
 	hold = esb_channel_search_poll(false);
 	assert(!hold);
 	assert(nini_follow.state == NINI_FOLLOW_IDLE);
 	assert(sys_write_calls == 1 && last_saved_stored == 52);
 	assert(retained_storage.rf_channel == 52);
-	assert(led_begin_calls == 1 && led_result_calls == 1 && led_success_calls == 1);
-	assert(led_partial_calls == 0 && led_failed_calls == 0);
-	assert(strcmp(order_log, "PPWL") == 0); /* 写在前、灯在后 */
+	assert(led_begin_calls == 1 && led_result_calls == 1 && led_hop_success_calls == 1);
+	assert(led_success_calls == 0 && led_partial_calls == 0 && led_failed_calls == 0);
+	assert(strcmp(order_log, "PPWH") == 0); /* 写在前、灯在后 */
 	assert(count_log("nini: follow saved") == 1);
 	/* 再次 poll 不再重复写/闪灯 */
 	fixture_now = 2700;
 	(void)esb_channel_search_poll(false);
-	assert(sys_write_calls == 1 && led_success_calls == 1);
+	assert(sys_write_calls == 1 && led_hop_success_calls == 1 && led_success_calls == 0);
 }
 
 static void test_probe_short_timeout_and_legacy_timeout(void)
@@ -732,11 +759,14 @@ static void test_probe_short_timeout_and_legacy_timeout(void)
 	uint32_t failures_before = ping_failures;
 	int state_before = esb_conn_state;
 	int resync_before = resync_requests;
+	int wake_before = wake_sem_gives;
 	fixture_now = 1111;
 	esb_ping_timeout(1111);
 	assert(!ping_pending && !ping_follow_probe);
 	assert(ping_failures == failures_before && esb_conn_state == state_before);
-	assert(resync_requests == resync_before + 1);
+	assert(resync_requests == resync_before);
+	assert(atomic_get(&ping_resync_requested) == 0);
+	assert(wake_sem_gives == wake_before + 1);
 	struct nini_follow_event event;
 	assert(nini_follow_queue_pop_locked(&nini_follow_queue, &event));
 	assert(event.kind == NINI_FOLLOW_EV_PING_MISS && event.channel == radio_channel);
@@ -752,37 +782,72 @@ static void test_probe_short_timeout_and_legacy_timeout(void)
 	esb_ping_timeout(1897);
 	assert(ping_pending);
 	resync_before = resync_requests;
+	wake_before = wake_sem_gives;
 	fixture_now = 1898;
 	esb_ping_timeout(1898);
 	assert(!ping_pending);
 	assert(ping_failures == 1);
 	assert(esb_conn_state == ESB_ST_PAIRED);
 	assert(resync_requests == resync_before);
-	assert(nini_follow_queue_pop_locked(&nini_follow_queue, &event));
-	assert(event.kind == NINI_FOLLOW_EV_PING_MISS);
+	assert(wake_sem_gives == wake_before);
+	assert(!nini_follow_queue_pop_locked(&nini_follow_queue, &event));
 }
 
 static void test_connection_ping_yield_and_note_external(void)
 {
+	/* v38 稳态语义：IDLE 下即使上一 PING 尚 pending，窗口到期仍照常发包 */
 	reset_fixture();
+	fixture_now = 2000;
 	ping_pending = true;
-	atomic_set(&ping_resync_requested, 1);
-	atomic_set(&next_ping_deadline_ms, 1000);
-	assert(connection_service_ping(2000) == 25);
-	assert(atomic_get(&next_ping_deadline_ms) == 2025);
-	assert(atomic_get(&ping_resync_requested) == 1);
-	assert(write_ping_calls == 0);
-
-	ping_pending = false;
-	atomic_set(&next_ping_deadline_ms, 1000);
+	ping_send_time = 1995;
+	atomic_set(&next_ping_deadline_ms, 0);
+	fixture_tdma_wake_valid = true;
+	fixture_tdma_wake_ms = 0;
 	assert(connection_service_ping(2000) == 0);
 	assert(write_ping_calls == 1 && write_ping_depth == 0);
+	assert(ping_pending); /* 新 PING 覆盖在途状态，由 esb_queue_ping 置位 */
+	assert(atomic_get(&ping_sched_stats.due) == 1);
+
+	/* ARMED 快探测窗口内：普通 PING 让路，不发包也不消费 resync 请求 */
+	reset_fixture();
+	fixture_now = 1000;
+	push_event(NINI_FOLLOW_EV_SET, 52, 52, 84, 1000);
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_ARMED);
+	assert(nini_follow.armed_ms == 1000);
+	assert(write_ping_calls == 0);
+	fixture_now = 1000 + NINI_FOLLOW_FAST_PROBE_START_MS;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	ping_pending = false;
+	assert(connection_service_ping(fixture_now) == 25);
+	assert(write_ping_calls == 0);
+	assert(atomic_get(&ping_resync_requested) == 1);
+	/* follow 自己的快探测仍可发包，且不改 resync 请求 */
+	(void)esb_channel_search_poll(false);
+	assert(write_ping_calls == 1 && radio_channel == 84);
+	assert(ping_pending && ping_follow_probe);
+	assert(atomic_get(&ping_resync_requested) == 1);
+
+	/* 边界：arm+999ms 尚未进入快探测窗口，普通 PING 照常发 */
+	reset_fixture();
+	fixture_now = 1000;
+	push_event(NINI_FOLLOW_EV_SET, 52, 52, 84, 1000);
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_ARMED);
+	fixture_now = 1000 + NINI_FOLLOW_FAST_PROBE_START_MS - 1;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	ping_pending = false;
+	assert(connection_service_ping(fixture_now) == 0);
+	assert(write_ping_calls == 1 && !ping_follow_probe);
 	assert(atomic_get(&ping_resync_requested) == 0);
 
 	/* 外部探测 PING 推进调度截止但保留 ISR 期间的 resync 请求 */
 	fixture_now = 5000;
 	atomic_set(&next_ping_deadline_ms, 0);
 	atomic_set(&ping_resync_requested, 1);
+	ping_pending = false;
 	atomic_set(&ping_server_phase_aligned, 1);
 	ping_aligned_interval_ms = 997;
 	connection_note_external_ping_sent(35);
@@ -833,7 +898,7 @@ void fixture_push_new_announce(void)
 
 static void test_manual_mailbox_same_channel_and_timeout(void)
 {
-	/* 同信道手动：不 retune、不拆 wait_normal、写正确 stored、一次 LED_SUCCESS */
+	/* 同信道手动：不 retune、不拆 wait_normal、写正确 stored、一次 LED_HOP_SUCCESS */
 	reset_fixture();
 	nini_manual_box.target = 84;
 	nini_manual_box.stored = 84;
@@ -854,9 +919,9 @@ static void test_manual_mailbox_same_channel_and_timeout(void)
 	assert(atomic_get(&nini_manual_slot_state) == 3);
 	assert(nini_manual_box.result_err == 0 && nini_manual_box.result_saved);
 	assert(sys_write_calls == 1 && last_saved_stored == 84);
-	assert(led_success_calls == 1 && led_partial_calls == 0);
+	assert(led_hop_success_calls == 1 && led_success_calls == 0 && led_partial_calls == 0);
 
-	/* 跨信道不可达目标：2s PROBING 超时回旧信道、不写 NVS、无 LED_SUCCESS */
+	/* 跨信道不可达目标：2s PROBING 超时回旧信道、不写 NVS、无成功灯 */
 	reset_fixture();
 	fixture_now = 2000;
 	nini_manual_box.target = 60;
@@ -879,7 +944,7 @@ static void test_manual_mailbox_same_channel_and_timeout(void)
 	assert(radio_channel == 84 && fixture_rf_channel == 84);
 	assert(rf_set_calls == 2);
 	assert(sys_write_calls == 0 && retained_storage.rf_channel == 0xFF);
-	assert(led_success_calls == 0);
+	assert(led_hop_success_calls == 0 && led_success_calls == 0);
 	assert(atomic_get(&nini_manual_slot_state) == 3);
 	assert(nini_manual_box.result_err == -ETIMEDOUT && !nini_manual_box.result_saved);
 }
@@ -900,7 +965,8 @@ static void test_persist_retry_without_partial_led(void)
 	assert(nini_follow.state == NINI_FOLLOW_CONFIRMED);
 	assert(nini_follow.persist_attempts == 1);
 	assert(sys_write_calls == 1);
-	assert(led_success_calls == 0 && led_partial_calls == 0 && led_failed_calls == 0);
+	assert(led_hop_success_calls == 0 && led_success_calls == 0 && led_partial_calls == 0
+	       && led_failed_calls == 0);
 	assert(count_log("nini: NVS error") == 1);
 	/* 250ms 退避：不足不重试 */
 	fixture_now = 1050 + NINI_FOLLOW_RETRY_1_MS - 1;
@@ -910,9 +976,276 @@ static void test_persist_retry_without_partial_led(void)
 	(void)esb_channel_search_poll(false);
 	assert(sys_write_calls == 2);
 	assert(nini_follow.state == NINI_FOLLOW_IDLE);
-	assert(led_success_calls == 1 && led_partial_calls == 0);
+	assert(led_hop_success_calls == 1 && led_success_calls == 0 && led_partial_calls == 0);
 	assert(atomic_get(&nini_manual_slot_state) == 3);
 	assert(nini_manual_box.result_err == 0 && nini_manual_box.result_saved);
+}
+
+static void test_follow_ping_pause_states(void)
+{
+	/* ARMED arm+999ms：快探测窗口未开始，普通 PING 照常发包并消费 resync */
+	reset_fixture();
+	fixture_now = 1000;
+	push_event(NINI_FOLLOW_EV_SET, 52, 52, 84, 1000);
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_ARMED && nini_follow.armed_ms == 1000);
+	fixture_now = 1999;
+	assert(!esb_nini_follow_ping_owned());
+	fixture_tdma_wake_valid = true;
+	fixture_tdma_wake_ms = 0;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	assert(connection_service_ping(1999) == 0);
+	assert(write_ping_calls == 1 && !ping_follow_probe);
+	assert(atomic_get(&ping_resync_requested) == 0);
+
+	/* ARMED arm+1000ms：follow 接管，普通 PING 让路但 follow 快探测仍发 */
+	reset_fixture();
+	fixture_now = 1000;
+	push_event(NINI_FOLLOW_EV_SET, 52, 52, 84, 1000);
+	(void)esb_channel_search_poll(false);
+	fixture_now = 2000;
+	assert(esb_nini_follow_ping_owned());
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	assert(connection_service_ping(2000) == 25);
+	assert(write_ping_calls == 0 && atomic_get(&ping_resync_requested) == 1);
+	(void)esb_channel_search_poll(false);
+	assert(write_ping_calls == 1 && ping_follow_probe && radio_channel == 84);
+	assert(atomic_get(&ping_resync_requested) == 1);
+
+	/* PROBING：follow 独占 PING */
+	reset_fixture();
+	fixture_now = 1000;
+	push_event(NINI_FOLLOW_EV_SET, 52, 52, 84, 1000);
+	push_event(NINI_FOLLOW_EV_PING_MISS, 0, 0, 84, 2500);
+	push_event(NINI_FOLLOW_EV_PING_MISS, 0, 0, 84, 2600);
+	fixture_now = 2600;
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_PROBING);
+	assert(esb_nini_follow_ping_owned());
+	int writes = write_ping_calls;
+	ping_pending = false;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	assert(connection_service_ping(2601) == 25);
+	assert(write_ping_calls == writes);
+	assert(atomic_get(&ping_resync_requested) == 1);
+
+	/* CONFIRMED 且 channel_wait_normal：follow 仍独占 PING */
+	reset_fixture();
+	fixture_now = 1000;
+	push_event(NINI_FOLLOW_EV_SET, 52, 52, 84, 1000);
+	push_event(NINI_FOLLOW_EV_PING_MISS, 0, 0, 84, 2500);
+	push_event(NINI_FOLLOW_EV_PING_MISS, 0, 0, 84, 2600);
+	fixture_now = 2600;
+	(void)esb_channel_search_poll(false);
+	fixture_now = 2650;
+	sim_pong(52, NINI_FOLLOW_EV_PONG, 0, 0, 2650, false);
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_CONFIRMED && channel_wait_normal);
+	assert(esb_nini_follow_ping_owned());
+	writes = write_ping_calls;
+	ping_pending = false;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	fixture_now = 2651;
+	assert(connection_service_ping(2651) == 25);
+	assert(write_ping_calls == writes);
+	assert(atomic_get(&ping_resync_requested) == 1);
+
+	/* 数据闸恢复（found 块清 wait_normal）后释放 PING；收尾回 IDLE 后照常调度 */
+	fixture_now = 2660;
+	sim_pong(52, NINI_FOLLOW_EV_NORMAL, 0, 0, 2660, true);
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_CONFIRMED && !channel_wait_normal);
+	assert(!esb_nini_follow_ping_owned());
+	writes = write_ping_calls;
+	fixture_tdma_wake_valid = true;
+	fixture_tdma_wake_ms = 0;
+	ping_pending = false;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	fixture_now = 2661;
+	assert(connection_service_ping(2661) == 0);
+	assert(write_ping_calls == writes + 1 && !ping_follow_probe);
+	assert(atomic_get(&ping_resync_requested) == 0);
+	ping_pending = false;
+	(void)esb_channel_search_poll(false);
+	assert(nini_follow.state == NINI_FOLLOW_IDLE);
+	assert(!esb_nini_follow_ping_owned());
+	writes = write_ping_calls;
+	atomic_set(&ping_resync_requested, 1);
+	atomic_set(&next_ping_deadline_ms, 0);
+	fixture_now = 2662;
+	assert(connection_service_ping(2662) == 0);
+	assert(write_ping_calls == writes + 1 && !ping_follow_probe);
+	assert(atomic_get(&ping_resync_requested) == 0);
+}
+
+struct sim_reply {
+	int64_t due;
+	uint8_t channel;
+	uint8_t kind;
+	bool normal_tuple;
+};
+
+struct model_result {
+	unsigned gap_log;
+	unsigned after_log;
+	int64_t t_sw;
+	int64_t t_ready;
+	int64_t old_pong_at_retune;
+};
+
+static void sim_schedule(struct sim_reply *q, int *n, int64_t due, uint8_t channel,
+			 uint8_t kind, bool normal_tuple)
+{
+	assert(*n < 16);
+	q[*n] = (struct sim_reply){.due = due, .channel = channel, .kind = kind,
+				  .normal_tuple = normal_tuple};
+	(*n)++;
+}
+
+static void sim_deliver_due(struct sim_reply *q, int *n, int64_t t,
+			    int64_t *last_old_pong)
+{
+	while (*n > 0) {
+		int best = -1;
+		for (int i = 0; i < *n; i++) {
+			if (q[i].due <= t && (best < 0 || q[i].due < q[best].due)) {
+				best = i;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		struct sim_reply r = q[best];
+		q[best] = q[--(*n)];
+		fixture_now = t;
+		sim_pong(r.channel, r.kind, 52, 52, r.due, r.normal_tuple);
+		own_pong_time = r.due;
+		if (r.channel == 84) {
+			*last_old_pong = r.due;
+		}
+	}
+}
+
+static void run_switch_model(int64_t t0, bool delay_tuple, struct model_result *out)
+{
+	reset_fixture();
+	const int64_t t_rf = t0 + 3000;
+	struct sim_reply replies[16];
+	int reply_count = 0;
+	int64_t t = t0;
+	int64_t next_timeout = t0;
+	int64_t t_sw = -1, t_ready = -1, last_old_pong = 0;
+	int normal_at_fast = -1;
+	bool tuple_delayed = false;
+	int64_t limit = t_rf + 5000;
+
+	fixture_now = t;
+	own_pong_time = t;
+	while (t <= limit) {
+		sim_deliver_due(replies, &reply_count, t, &last_old_pong);
+		fixture_now = t;
+		if (normal_at_fast < 0 && nini_follow.state == NINI_FOLLOW_ARMED
+		    && t >= nini_follow.armed_ms + NINI_FOLLOW_FAST_PROBE_START_MS) {
+			normal_at_fast = normal_ping_issued;
+		}
+		int writes_before = write_ping_calls;
+		int rf_before = rf_set_calls;
+		bool wait_before = channel_wait_normal;
+		bool hold = esb_channel_search_poll(false);
+		if (rf_before == 0 && rf_set_calls > 0) {
+			t_sw = t;
+		}
+		if (t_sw >= 0 && t_ready < 0 && wait_before && !channel_wait_normal) {
+			t_ready = t;
+		}
+		if (t_sw >= 0 && sys_write_calls > 0
+		    && nini_follow.state == NINI_FOLLOW_IDLE) {
+			break;
+		}
+		if (!hold) {
+			(void)connection_service_ping(t);
+		}
+		for (int w = writes_before; w < write_ping_calls; w++) {
+			bool confirm_req =
+				last_ping_data[7] == ESB_PING_FLAG_CHANNEL_CONFIRM;
+			uint8_t ch = radio_channel;
+			if (ch == 84 && t < t_rf) {
+				sim_schedule(replies, &reply_count, t + 8, 84,
+					     NINI_FOLLOW_EV_SET, false);
+			} else if (ch == 52) {
+				if (confirm_req) {
+					sim_schedule(replies, &reply_count, t + 8, 52,
+						     NINI_FOLLOW_EV_PONG, false);
+				} else if (delay_tuple && !tuple_delayed) {
+					tuple_delayed = true;
+					sim_schedule(replies, &reply_count, t + 8, 52,
+						     NINI_FOLLOW_EV_PONG, false);
+				} else {
+					bool tuple = channel_wait_normal;
+					sim_schedule(replies, &reply_count, t + 8, 52,
+						     NINI_FOLLOW_EV_NORMAL, tuple);
+				}
+			}
+		}
+		if (t >= next_timeout) {
+			esb_ping_timeout(t);
+			next_timeout += 105;
+		}
+		t += 5;
+	}
+	assert(t_sw >= t_rf);
+	assert(t_ready > t_sw);
+	assert(normal_at_fast >= 0);
+	assert(normal_ping_issued == normal_at_fast);
+	assert(nini_follow.state == NINI_FOLLOW_IDLE);
+	assert(sys_write_calls == 1 && last_saved_stored == 52);
+	assert(!last_sys_write_wait_normal);
+	assert(led_hop_success_calls == 1 && led_success_calls == 0);
+	assert(count_log("nini: fast probe start") == 1);
+	assert(count_log("nini: retune done") == 1);
+	const char *p = strstr(log_text, "nini: link ready");
+	assert(p != NULL);
+	unsigned g_log = 0, after_log = 0;
+	assert(sscanf(p, "nini: link ready ch=%*u since_last_old_pong_ms=%u after_retune_ms=%u",
+		      &g_log, &after_log) == 2);
+	int64_t old_pong = nini_retune_old_pong_ms;
+	assert(old_pong == last_old_pong);
+	assert((int64_t)g_log == t_ready - old_pong);
+	assert((int64_t)after_log == t_ready - t_sw);
+	assert(g_log < 800);
+	assert(after_log < 300);
+	out->gap_log = g_log;
+	out->after_log = after_log;
+	out->t_sw = t_sw;
+	out->t_ready = t_ready;
+	out->old_pong_at_retune = old_pong;
+	char *wpos = strrchr(order_log, 'W');
+	char *hpos = strrchr(order_log, 'H');
+	assert(wpos != NULL && hpos != NULL && wpos < hpos);
+	/* 再 poll 500ms：不重复写 NVS、不重复闪灯 */
+	for (int i = 0; i < 100; i++) {
+		t += 5;
+		fixture_now = t;
+		(void)esb_channel_search_poll(false);
+	}
+	assert(sys_write_calls == 1 && led_hop_success_calls == 1 && led_success_calls == 0);
+}
+
+static void test_clean_switch_gap_model(void)
+{
+	struct model_result r;
+	/* 正常 tuple；错开 5ms 网格/105ms 超时相位 */
+	run_switch_model(1000, false, &r);
+	run_switch_model(1003, false, &r);
+	run_switch_model(1007, false, &r);
+	/* 首个 NORMAL proof 只回 CHANNEL_CONFIRM 类 PONG（延迟一拍 tuple） */
+	run_switch_model(1000, true, &r);
+	run_switch_model(1007, true, &r);
 }
 
 int main(void)
@@ -920,9 +1253,11 @@ int main(void)
 	test_auto_cross_channel_closed_loop();
 	test_probe_short_timeout_and_legacy_timeout();
 	test_connection_ping_yield_and_note_external();
+	test_follow_ping_pause_states();
 	test_retune_final_check_announce_seq();
 	test_manual_mailbox_same_channel_and_timeout();
 	test_persist_retry_without_partial_led();
+	test_clean_switch_gap_model();
 	printf("nini_follow_integration: all tests passed\n");
 	return 0;
 }

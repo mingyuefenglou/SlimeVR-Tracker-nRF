@@ -1954,8 +1954,10 @@ static void esb_ping_timeout(int64_t now)
 #if CONFIG_NINI_CHANNEL_FOLLOW
 		wake_follow = !legacy_timeout;
 		ping_follow_probe = false;
-		(void)nini_follow_queue_push_locked(&nini_follow_queue, NINI_FOLLOW_EV_PING_MISS,
-						    0, 0, radio_channel, now);
+		if (wake_follow) {
+			(void)nini_follow_queue_push_locked(&nini_follow_queue, NINI_FOLLOW_EV_PING_MISS,
+							    0, 0, radio_channel, now);
+		}
 #endif
 		ping_success_streak = 0;
 		if (legacy_timeout) {
@@ -1976,7 +1978,7 @@ static void esb_ping_timeout(int64_t now)
 	irq_unlock(key);
 #if CONFIG_NINI_CHANNEL_FOLLOW
 	if (wake_follow) {
-		connection_request_ping_resync();
+		connection_wake_only();
 	}
 #endif
 	if (threshold_reached) {
@@ -4995,7 +4997,7 @@ static bool nini_follow_poll(bool blocked)
 			nini_follow_disarm(&nini_follow);
 		} else if (action == NINI_FOLLOW_ACTION_FINISH_SAVED) {
 			bool was_manual = nini_follow.manual;
-			nini_follow_led_terminal(LED_SUCCESS);
+			nini_follow_led_terminal(LED_HOP_SUCCESS);
 			LOG_INF("nini: follow saved ch=%u stored=%u", radio_channel,
 				(unsigned)nini_follow.stored);
 			nini_link_ready_log_pending = false;
@@ -5575,12 +5577,16 @@ int nini_follow_manual_clear(bool persist)
 }
 
 #if CONFIG_NINI_CHANNEL_FOLLOW
-bool esb_ping_is_pending(void)
+bool esb_nini_follow_ping_owned(void)
 {
-	unsigned key = irq_lock();
-	bool pending = ping_pending;
-	irq_unlock(key);
-	return pending;
+	bool owned;
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	owned = nini_follow_want_fast_probe(&nini_follow, k_uptime_get())
+		|| nini_follow.state == NINI_FOLLOW_RETUNING
+		|| nini_follow.state == NINI_FOLLOW_PROBING
+		|| (nini_follow.state == NINI_FOLLOW_CONFIRMED && channel_wait_normal);
+	k_mutex_unlock(&esb_radio_lock);
+	return owned;
 }
 #endif
 

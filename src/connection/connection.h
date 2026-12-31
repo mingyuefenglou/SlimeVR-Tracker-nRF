@@ -32,6 +32,8 @@ void connection_request_ping_resync(void);
 #if CONFIG_NINI_CHANNEL_FOLLOW
 /* follow 探测/证明 PING 直发后推进调度截止（不清 resync_requested）。 */
 void connection_note_external_ping_sent(uint32_t interval_ms);
+/* 仅唤醒连接线程（给 connection_wake_sem），不置 ping_resync_requested。 */
+void connection_wake_only(void);
 #endif
 /* Relay thread: a child frame is waiting to be forwarded. */
 void connection_relay_wake(void);
